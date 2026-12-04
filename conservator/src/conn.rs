@@ -1423,7 +1423,8 @@ impl PooledConnection {
     ///   `queue_mode`. Start from `PoolConfig::default()` or `PoolConfig::new(max_size)` to keep
     ///   the `deadpool-postgres` defaults for the fields you do not set. `max_size` must be at
     ///   least 1: a pool of 0 connections would accept the configuration and then never hand out
-    ///   a connection, so `0` returns [`Error::InvalidPoolConfig`]. Also set `timeouts.wait` in
+    ///   a connection, so `0` returns [`Error::InvalidPoolConfig`] ([`Self::from_config`] does
+    ///   not check this). Also set `timeouts.wait` in
     ///   production, so a saturated pool returns a timeout error instead of waiting forever.
     /// - `manager_config` sets the [`RecyclingMethod`] used when a connection is handed out
     ///   again. `ManagerConfig::default()` is [`RecyclingMethod::Fast`], the same as

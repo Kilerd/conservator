@@ -153,7 +153,8 @@ pub trait Domain: Selectable {
 ///     `(owner, ..)`), so that a conflict with another owner's row fails instead of updating it.
 ///   - Update through `D::update().set(..).filter(D::OWNER_COLUMN.eq(current) & <pk filter>)` and
 ///     check that exactly one row was affected (see the example), or first lock the row in the
-///     same transaction with an owner-scoped `select().for_update()`.
+///     same transaction with an owner-scoped `select().for_update()` and then modify and write
+///     back the value that select returned, not the incoming one.
 /// - Keep the owner column `NOT NULL`. If the field is an `Option<T>`, `OWNER_COLUMN.eq(None)`
 ///   renders `"owner" = $1` with a `NULL` parameter, which matches no row: rows without an owner
 ///   are invisible to owner-scoped queries, not shared between owners.
@@ -223,7 +224,8 @@ pub trait Domain: Selectable {
 /// assert!(insert_owned(&current_tenant, foreign).is_err());
 ///
 /// /// Updates match by key, so put the owner into the filter instead of checking `owner()`:
-/// /// another owner's `id` then affects 0 rows. Run it with `.execute(&tx).await?` and treat
+/// /// another owner's `id` then affects 0 rows. Only live rows match, so deleting twice is a
+/// /// no-op that keeps the first deletion time. Run it with `.execute(&tx).await?` and treat
 /// /// anything but 1 affected row as "not found".
 /// fn soft_delete_owned<D>(current: D::Owner, id: D::PrimaryKey, at: D::DeletedAt) -> SqlResult
 /// where
@@ -232,14 +234,15 @@ pub trait Domain: Selectable {
 ///     let pk: Field<D::PrimaryKey> = Field::new(D::PK_FIELD_NAME, D::TABLE_NAME, true);
 ///     D::update()
 ///         .set(D::SOFT_DELETE_COLUMN, Some(at))
-///         .filter(D::OWNER_COLUMN.eq(current) & pk.eq(id))
+///         .filter(D::OWNER_COLUMN.eq(current) & pk.eq(id) & D::SOFT_DELETE_COLUMN.is_null())
 ///         .build()
 /// }
 ///
 /// let update = soft_delete_owned::<Order>(current_tenant, 1, Utc::now());
 /// assert_eq!(
 ///     update.sql,
-///     "UPDATE orders SET \"deleted_at\" = $1 WHERE (\"tenant_id\" = $2 AND \"id\" = $3)"
+///     "UPDATE orders SET \"deleted_at\" = $1 \
+///      WHERE ((\"tenant_id\" = $2 AND \"id\" = $3) AND \"deleted_at\" IS NULL)"
 /// );
 /// ```
 pub trait OwnedDomain: Domain {

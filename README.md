@@ -123,7 +123,7 @@ assert_eq!(pool.recycling_method(), Some(&RecyclingMethod::Verified));
 
 - Pass `PoolConfig::default()` / `ManagerConfig::default()` to keep a default; both together build the same pool as `from_url`.
 - `recycling_method()` / `manager_config()` return `None` only for handles created with `PooledConnection::from(pool)`, because `deadpool-postgres` does not expose the manager config of an existing pool. They read back the config given to `from_config` / `from_config_with_tls` (`config.manager`) as well.
-- `max_size` must be at least 1; `PoolConfig::new(0)` returns `Error::InvalidPoolConfig` (a pool of 0 connections never hands one out). Set `timeouts.wait` in production so a saturated pool returns a timeout error instead of waiting forever.
+- `max_size` must be at least 1: `from_url_with_pool_config` rejects `max_size = 0` with `Error::InvalidPoolConfig` (a pool of 0 connections never hands one out). `from_config` / `from_config_with_tls` do not validate it, so check `config.pool` yourself there. Set `timeouts.wait` in production so a saturated pool returns a timeout error instead of waiting forever.
 - `RecyclingMethod::Clean` runs session-level statements (`RESET ALL`, `pg_advisory_unlock_all()`, `DISCARD TEMP`, ...) on every checkout; do not use it behind a transaction-pooling proxy (see [Using with PgBouncer](#using-with-pgbouncer-transaction-pooling)).
 - A `RecyclingMethod::Custom` query must not contain `DISCARD ALL` or `DEALLOCATE`: they drop the server-side prepared statements while the statement cache still holds them, so later cache hits fail with `prepared statement ... does not exist` (SQLSTATE `26000`, not retried automatically).
 
@@ -244,16 +244,17 @@ violation), but not writes that match an existing row by key:
   unless the conflict target includes the owner column (a unique index on `(owner, ..)`), so a
   conflict with another owner's row fails instead of updating it.
 - Update with the owner in the filter and check the affected row count, or lock the row first
-  with an owner-scoped `select().for_update()` in the same transaction:
+  with an owner-scoped `select().for_update()` in the same transaction and then modify and write
+  back the value that select returned, not the incoming one:
 
 ```rust
 let pk: Field<D::PrimaryKey> = Field::new(D::PK_FIELD_NAME, D::TABLE_NAME, true);
 let affected = D::update()
     .set(D::SOFT_DELETE_COLUMN, Some(now))
-    .filter(D::OWNER_COLUMN.eq(current) & pk.eq(id))
+    .filter(D::OWNER_COLUMN.eq(current) & pk.eq(id) & D::SOFT_DELETE_COLUMN.is_null())
     .execute(&tx)
     .await?;
-if affected != 1 { /* not found (or not yours) */ }
+if affected != 1 { /* not found, not yours, or already deleted */ }
 ```
 
 ### Auto-generated Methods
