@@ -35,6 +35,19 @@ struct CreateJob {
     status: String,
 }
 
+#[derive(Debug, Clone, Domain)]
+#[domain(table = "projects")]
+struct Project {
+    #[domain(primary_key)]
+    project_id: i32,
+    project_name: String,
+}
+
+#[derive(Debug, Creatable)]
+struct CreateProject {
+    project_name: String,
+}
+
 async fn setup_test_db() -> PooledConnection {
     let container = get_container();
     let port = container.get_host_port_ipv4(5432);
@@ -76,11 +89,15 @@ async fn setup_test_db() -> PooledConnection {
     let conn = pool.get().await.unwrap();
     conn.client()
         .batch_execute(
-            "CREATE TABLE jobs (
+            "CREATE TABLE projects (
+                project_id SERIAL PRIMARY KEY,
+                project_name TEXT NOT NULL
+            );
+            CREATE TABLE jobs (
                 id SERIAL PRIMARY KEY,
                 name TEXT NOT NULL UNIQUE,
                 status TEXT NOT NULL
-            )",
+            );",
         )
         .await
         .unwrap();
@@ -313,6 +330,194 @@ async fn test_for_key_share_compatible_with_for_no_key_update_and_blocks_for_upd
     tx1.commit().await.unwrap();
 }
 
+#[tokio::test]
+async fn test_for_update_wait_blocks_until_lock_timeout() {
+    let pool = setup_test_db().await;
+    let pk = CreateJob {
+        name: "blocking_job".to_string(),
+        status: "pending".to_string(),
+    }
+    .insert::<Job>()
+    .returning_pk(&pool)
+    .await
+    .unwrap();
+
+    let mut conn1 = pool.get().await.unwrap();
+    let tx1 = conn1.begin().await.unwrap();
+    Job::select()
+        .filter(Job::COLUMNS.id.eq(pk))
+        .for_update()
+        .one(&tx1)
+        .await
+        .unwrap();
+
+    // Default RowLockWait::Wait blocks until lock_timeout expires (55P03)
+    let mut conn2 = pool.get().await.unwrap();
+    let tx2 = conn2.begin().await.unwrap();
+    tx2.execute("SET LOCAL lock_timeout = '100ms'", &[])
+        .await
+        .unwrap();
+    let err = Job::select()
+        .filter(Job::COLUMNS.id.eq(pk))
+        .for_update()
+        .one(&tx2)
+        .await
+        .unwrap_err();
+    assert!(
+        is_lock_not_available(&err),
+        "expected LOCK_NOT_AVAILABLE (55P03) after lock_timeout, got: {:?}",
+        err
+    );
+
+    tx2.rollback().await.unwrap();
+    tx1.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_row_lock_with_join_defaults_to_primary_table_only_and_skip_locked_does_not_overskip()
+{
+    let pool = setup_test_db().await;
+    let project_id = CreateProject {
+        project_name: "shared_project".to_string(),
+    }
+    .insert::<Project>()
+    .returning_pk(&pool)
+    .await
+    .unwrap();
+    let job1_id = CreateJob {
+        name: "joined_job_1".to_string(),
+        status: "pending".to_string(),
+    }
+    .insert::<Job>()
+    .returning_pk(&pool)
+    .await
+    .unwrap();
+    let job2_id = CreateJob {
+        name: "joined_job_2".to_string(),
+        status: "pending".to_string(),
+    }
+    .insert::<Job>()
+    .returning_pk(&pool)
+    .await
+    .unwrap();
+
+    // Worker 1 locks job1 with INNER JOIN projects; default OF jobs locks ONLY jobs, not projects
+    let mut conn1 = pool.get().await.unwrap();
+    let tx1 = conn1.begin().await.unwrap();
+    let claimed1 = Job::select()
+        .join("projects", Project::COLUMNS.project_id.eq(project_id))
+        .order_by(Job::COLUMNS.id)
+        .limit(1)
+        .for_update_skip_locked()
+        .one(&tx1)
+        .await
+        .unwrap();
+    assert_eq!(claimed1.id, job1_id);
+
+    // Concurrent transaction can still lock the joined projects row (proves projects was NOT locked)
+    let mut conn2 = pool.get().await.unwrap();
+    {
+        let tx_proj = conn2.begin().await.unwrap();
+        let proj = Project::select()
+            .filter(Project::COLUMNS.project_id.eq(project_id))
+            .for_update_nowait()
+            .one(&tx_proj)
+            .await
+            .unwrap();
+        assert_eq!(proj.project_id, project_id);
+        assert_eq!(proj.project_name, "shared_project");
+        tx_proj.rollback().await.unwrap();
+    }
+
+    // Worker 2 running the same joined SKIP LOCKED query must NOT falsely skip job2
+    let tx2 = conn2.begin().await.unwrap();
+    let claimed2 = Job::select()
+        .join("projects", Project::COLUMNS.project_id.eq(project_id))
+        .order_by(Job::COLUMNS.id)
+        .limit(1)
+        .for_update_skip_locked()
+        .one(&tx2)
+        .await
+        .unwrap();
+    assert_eq!(claimed2.id, job2_id);
+
+    // Job 1 itself IS locked
+    let mut conn3 = pool.get().await.unwrap();
+    {
+        let tx3 = conn3.begin().await.unwrap();
+        let err = Job::select()
+            .filter(Job::COLUMNS.id.eq(job1_id))
+            .for_update_nowait()
+            .one(&tx3)
+            .await
+            .unwrap_err();
+        assert!(is_lock_not_available(&err));
+        tx3.rollback().await.unwrap();
+    }
+
+    tx2.commit().await.unwrap();
+    tx1.commit().await.unwrap();
+
+    // Explicit lock_of(["jobs", "projects"]) DOES lock both tables
+    let tx_both = conn1.begin().await.unwrap();
+    Job::select()
+        .join("projects", Project::COLUMNS.project_id.eq(project_id))
+        .filter(Job::COLUMNS.id.eq(job1_id))
+        .lock_of(
+            RowLockStrength::Update,
+            RowLockWait::Wait,
+            ["jobs", "projects"],
+        )
+        .one(&tx_both)
+        .await
+        .unwrap();
+
+    let tx_check_proj = conn2.begin().await.unwrap();
+    let proj_err = Project::select()
+        .filter(Project::COLUMNS.project_id.eq(project_id))
+        .for_update_nowait()
+        .one(&tx_check_proj)
+        .await
+        .unwrap_err();
+    assert!(
+        is_lock_not_available(&proj_err),
+        "explicit lock_of([jobs, projects]) must lock projects too, got: {:?}",
+        proj_err
+    );
+    tx_check_proj.rollback().await.unwrap();
+    tx_both.commit().await.unwrap();
+
+    // LEFT JOIN with default OF jobs locks the non-nullable left table cleanly
+    let tx_left = conn1.begin().await.unwrap();
+    let left_rows = Job::select()
+        .left_join("projects", Project::COLUMNS.project_id.eq(99999))
+        .order_by(Job::COLUMNS.id)
+        .for_update()
+        .all(&tx_left)
+        .await
+        .unwrap();
+    assert_eq!(left_rows.len(), 2);
+
+    // Invalid combinations are rejected before hitting PostgreSQL
+    let invalid_left_target = Job::select()
+        .left_join("projects", Project::COLUMNS.project_id.eq(project_id))
+        .for_update_of(["projects"])
+        .all(&tx_left)
+        .await
+        .unwrap_err();
+    assert!(matches!(invalid_left_target, Error::InvalidQuery(_)));
+
+    let invalid_distinct = Job::select()
+        .distinct()
+        .for_update()
+        .all(&tx_left)
+        .await
+        .unwrap_err();
+    assert!(matches!(invalid_distinct, Error::InvalidQuery(_)));
+
+    tx_left.commit().await.unwrap();
+}
+
 // ============================================================================
 // Transaction savepoint (nested transaction) tests
 // ============================================================================
@@ -540,4 +745,103 @@ async fn test_nested_savepoints_and_outer_rollback() {
         .await
         .unwrap();
     assert_eq!(jobs_after.len(), 2);
+}
+
+#[tokio::test]
+async fn test_savepoint_special_characters_and_sql_injection_safety() {
+    let pool = setup_test_db().await;
+
+    CreateJob {
+        name: "baseline".to_string(),
+        status: "ok".to_string(),
+    }
+    .insert::<Job>()
+    .returning_pk(&pool)
+    .await
+    .unwrap();
+
+    let mut conn = pool.get().await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+
+    // Empty and NUL-byte names are rejected before executing SQL
+    assert!(matches!(
+        tx.savepoint("").await,
+        Err(Error::InvalidQuery(_))
+    ));
+    assert!(matches!(
+        tx.savepoint("bad\0sp").await,
+        Err(Error::InvalidQuery(_))
+    ));
+
+    // Names containing SQL injection payloads, quotes, semicolons, spaces, keywords, and Unicode
+    let special_names = [
+        "sp; DROP TABLE jobs; --",
+        "weird \"quote\"; DELETE FROM jobs; --",
+        "step 1 with spaces",
+        "select order from",
+        "保存点_中文 1; DROP TABLE jobs",
+    ];
+
+    // 1. Commit path for each special name
+    for (idx, name) in special_names.iter().enumerate() {
+        let sp = tx.savepoint(*name).await.unwrap();
+        CreateJob {
+            name: format!("committed_{}", idx),
+            status: "ok".to_string(),
+        }
+        .insert::<Job>()
+        .returning_pk(&sp)
+        .await
+        .unwrap();
+        sp.commit().await.unwrap();
+    }
+
+    // 2. Explicit rollback path for each special name
+    for (idx, name) in special_names.iter().enumerate() {
+        let sp = tx.savepoint(*name).await.unwrap();
+        CreateJob {
+            name: format!("rolled_back_{}", idx),
+            status: "temp".to_string(),
+        }
+        .insert::<Job>()
+        .returning_pk(&sp)
+        .await
+        .unwrap();
+        sp.rollback().await.unwrap();
+    }
+
+    // 3. Auto-rollback on Drop path for special names (including semicolon + quotes + Unicode)
+    for (idx, name) in special_names.iter().enumerate() {
+        let sp = tx.savepoint(*name).await.unwrap();
+        CreateJob {
+            name: format!("dropped_{}", idx),
+            status: "temp".to_string(),
+        }
+        .insert::<Job>()
+        .returning_pk(&sp)
+        .await
+        .unwrap();
+        // drop(sp) executes ROLLBACK TO "<escaped>"
+    }
+
+    tx.commit().await.unwrap();
+
+    // Table must still exist and contain only baseline + the 5 committed rows
+    let all_jobs = Job::select()
+        .order_by(Job::COLUMNS.id)
+        .all(&pool)
+        .await
+        .unwrap();
+    let names: Vec<&str> = all_jobs.iter().map(|j| j.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "baseline",
+            "committed_0",
+            "committed_1",
+            "committed_2",
+            "committed_3",
+            "committed_4",
+        ]
+    );
 }

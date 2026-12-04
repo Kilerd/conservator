@@ -26,4 +26,8 @@ pub enum Error {
     /// Query returned more than one row
     #[error("Query returned {0} rows, expected one")]
     TooManyRows(usize),
+
+    /// Invalid SQL query or identifier configuration
+    #[error("Invalid query: {0}")]
+    InvalidQuery(String),
 }

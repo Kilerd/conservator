@@ -103,7 +103,8 @@ let users = User::select()
     .all(&pool)
     .await?;
 
-// Row-level locking inside a transaction
+// Row-level locking inside a transaction (defaults to OF <primary_table> to avoid
+// unintentionally locking joined tables)
 use conservator::{RowLockStrength, RowLockWait};
 
 let next_job = Job::select()
@@ -117,7 +118,9 @@ let next_job = Job::select()
 // All four lock strengths & wait policies:
 // .for_update(), .for_no_key_update(), .for_share(), .for_key_share(),
 // .for_update_skip_locked(), .for_update_nowait(),
-// .lock(RowLockStrength::KeyShare, RowLockWait::NoWait)
+// .lock(RowLockStrength::KeyShare, RowLockWait::NoWait),
+// .lock_of(RowLockStrength::Update, RowLockWait::SkipLocked, ["jobs", "projects"]),
+// .for_update_of(["jobs", "projects"])
 ```
 
 #### Custom Return Type with `Selectable`
@@ -228,12 +231,13 @@ tx.commit().await?;
 let mut conn = pool.get().await?;
 let mut tx = conn.begin().await?;
 
-// Create a named or auto-named savepoint
+// Create a named or auto-named savepoint (named savepoints are quoted as PG identifiers)
 {
     let sp = tx.savepoint("optional_step").await?;
     // Operations inside the savepoint...
-    // sp.commit().await?;   // RELEASE SAVEPOINT
-    sp.rollback().await?;    // ROLLBACK TO SAVEPOINT (also automatic on drop)
+    // If a statement fails inside the savepoint, call rollback() (or drop it) rather than commit().
+    // sp.commit().await?;   // releases the savepoint
+    sp.rollback().await?;    // rolls back to the savepoint (also automatic on drop)
 }
 
 // Or use an auto-named savepoint via tx.transaction().await?

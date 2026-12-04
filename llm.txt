@@ -92,10 +92,14 @@ User::select()
     .all(&pool)
     .await?;
 
-// Row-level locking (inside a transaction):
+// Row-level locking (inside a transaction; defaults to OF <primary_table>):
 // .for_update(), .for_no_key_update(), .for_share(), .for_key_share(),
 // .for_update_skip_locked(), .for_update_nowait(),
-// .lock(RowLockStrength::NoKeyUpdate, RowLockWait::SkipLocked)
+// .lock(RowLockStrength::NoKeyUpdate, RowLockWait::SkipLocked),
+// .lock_of(RowLockStrength::Update, RowLockWait::Wait, ["jobs", "projects"]),
+// .for_update_of(["jobs", "projects"])
+// Note: try_build() / one() / all() / optional() reject locking with DISTINCT, GROUP BY,
+// or the nullable side of an outer join with Error::InvalidQuery.
 Job::select()
     .filter(Job::COLUMNS.status.eq("pending".to_string()))
     .order_by(Job::COLUMNS.id)
@@ -145,7 +149,8 @@ let mut tx = conn.begin().await?;
 // All operations use &tx instead of &pool
 let user_id = CreateUser { ... }.insert::<User>().returning_pk(&tx).await?;
 
-// Nested transaction via PostgreSQL SAVEPOINT (named or auto-named)
+// Nested transaction via PostgreSQL SAVEPOINT (named savepoints are identifier-quoted;
+// on error inside a savepoint, call rollback() or drop it rather than commit())
 {
     let sp = tx.savepoint("audit_step").await?; // or tx.transaction().await?
     User::update()
