@@ -395,6 +395,9 @@ fn is_unsupported_libpq_key(key: &str) -> bool {
             | "oauth_client_id"
             | "oauth_client_secret"
             | "oauth_scope"
+            | "ssl"
+            | "min_protocol_version"
+            | "max_protocol_version"
     )
 }
 
@@ -493,12 +496,16 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
     if let Some(host) = parsed_url.host() {
         // Strip IPv6 brackets (`[::1]` -> `::1`) via `url::Host::Ipv6` so `tokio-postgres`
         // connects directly to IPv6 literals instead of trying to resolve `[::1]` as a hostname.
+        // Domain hosts are percent-decoded like libpq, so `postgresql://%2Fvar%2Frun%2Fpostgresql/db`
+        // names the Unix socket directory `/var/run/postgresql`.
         let host_string = match host {
-            url::Host::Domain(d) => d.to_string(),
+            url::Host::Domain(d) => percent_decode_url_component(d, "host")?,
             url::Host::Ipv4(addr) => addr.to_string(),
             url::Host::Ipv6(addr) => addr.to_string(),
         };
-        config.host = Some(host_string);
+        if !host_string.is_empty() {
+            config.host = Some(host_string);
+        }
     }
     if let Some(port) = parsed_url.port() {
         config.port = Some(port);
@@ -522,7 +529,8 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
     let mut parsed_ssl_mode: Option<SslMode> = None;
     let mut ssl_root_cert: Option<SslRootCert> = None;
     let mut ssl_negotiation_direct = false;
-    let mut has_explicit_application_name = false;
+    let mut application_name: Option<String> = None;
+    let mut fallback_application_name: Option<String> = None;
 
     // Decode query parameters strictly per RFC 3986 percent-encoding (preserving `+` literally,
     // matching libpq rather than `application/x-www-form-urlencoded`).
@@ -531,9 +539,11 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
             if pair.is_empty() {
                 continue;
             }
-            let (raw_key, raw_value) = match pair.split_once('=') {
-                Some((k, v)) => (k, v),
-                None => (pair, ""),
+            let Some((raw_key, raw_value)) = pair.split_once('=') else {
+                let key = percent_decode_url_component(pair, "query parameter name")?;
+                return Err(Error::UrlParse(format!(
+                    "query parameter '{key}' is missing '=' (expected key=value)"
+                )));
             };
             let key = percent_decode_url_component(raw_key, "query parameter name")?;
             let value =
@@ -590,18 +600,10 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
                     config.channel_binding = Some(binding);
                 }
                 "application_name" => {
-                    if value.is_empty() {
-                        config.application_name = None;
-                        has_explicit_application_name = false;
-                    } else {
-                        config.application_name = Some(value);
-                        has_explicit_application_name = true;
-                    }
+                    application_name = Some(value).filter(|v| !v.is_empty());
                 }
                 "fallback_application_name" => {
-                    if !has_explicit_application_name && !value.is_empty() {
-                        config.application_name = Some(value);
-                    }
+                    fallback_application_name = Some(value).filter(|v| !v.is_empty());
                 }
                 "options" => {
                     if value.is_empty() {
@@ -870,9 +872,18 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
                 }
                 "host" => {
                     return Err(Error::UrlParse(
-                        "libpq parameter 'host' (Unix sockets / multi-host) is not supported by \
-                         from_url or from_url_with_tls; use `from_config` or `from_config_with_tls` \
-                         instead"
+                        "libpq parameter 'host' (multi-host / host override) is not supported by \
+                         from_url or from_url_with_tls; put the host in the URL authority (a Unix \
+                         socket directory can be percent-encoded, e.g. \
+                         postgresql://%2Fvar%2Frun%2Fpostgresql/db) or use `from_config` / \
+                         `from_config_with_tls` instead"
+                            .to_string(),
+                    ));
+                }
+                "ssl" => {
+                    return Err(Error::UrlParse(
+                        "libpq parameter 'ssl' is valid in libpq but not supported by from_url; \
+                         use sslmode=require instead"
                             .to_string(),
                     ));
                 }
@@ -896,6 +907,17 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
                 }
             }
         }
+    }
+
+    // Like libpq, `fallback_application_name` applies only when `application_name` is unset or
+    // empty, whatever order the two parameters appear in.
+    config.application_name = application_name.or(fallback_application_name);
+
+    // Like libpq, a URL with only `hostaddr` (no host in the authority) connects to that address
+    // and uses it as the host name for TLS verification. Without this, deadpool would add its
+    // default Unix socket hosts and tokio-postgres would reject the host/hostaddr count mismatch.
+    if config.host.is_none() {
+        config.host = config.hostaddr.map(|addr| addr.to_string());
     }
 
     // Matching libpq 16+, `sslrootcert=system` defaults omitted `sslmode` to `verify-full`,
@@ -1304,6 +1326,7 @@ impl PooledConnection {
     /// - `channel_binding`: `disable`, `prefer`, or `require` (mapped to
     ///   `deadpool_postgres::Config::channel_binding`)
     /// - `application_name` / `fallback_application_name`: PostgreSQL session application name
+    ///   (the fallback applies whenever `application_name` is absent or empty, in any order)
     /// - `options`: command-line options forwarded to PostgreSQL startup (`Config::options`)
     /// - `connect_timeout`: connection timeout in seconds (`0` disables timeout, matching `libpq`)
     /// - `tcp_user_timeout`: TCP user timeout in milliseconds (`0` leaves default)
@@ -1311,21 +1334,24 @@ impl PooledConnection {
     ///   `keepalives_count` / `keepalives_retries` (probe count)
     /// - `target_session_attrs`: `any`, `read-write`, or `read-only`
     /// - `load_balance_hosts`: `disable` or `random`
-    /// - `hostaddr`: numeric IPv4/IPv6 server address
+    /// - `hostaddr`: numeric IPv4/IPv6 server address (also used as the host when the URL
+    ///   authority has none, matching `libpq`)
     /// - `user`, `password`, `dbname`, `port`: query overrides (take precedence over URI authority/path, matching `libpq`)
     /// - `gssencmode=disable` and `sslsni=1` (accepted as matching `tokio-postgres` / `rustls` behavior; other values return [`Error::UrlParse`])
     ///
     /// IPv6 literal hosts (`[::1]`) have their brackets stripped before passing to `tokio-postgres`.
-    /// Percent-encoded `username`, `password`, `dbname`, and query parameter names/values are
-    /// decoded per RFC 3986 (`+` is preserved literally; encode literal `%` as `%25`; malformed
-    /// escapes, NUL bytes, or non-UTF-8 sequences return [`Error::UrlParse`] without leaking values).
+    /// Percent-encoded `host`, `username`, `password`, `dbname`, and query parameter names/values
+    /// are decoded per RFC 3986 (`+` is preserved literally; encode literal `%` as `%25`; malformed
+    /// escapes, NUL bytes, or non-UTF-8 sequences return [`Error::UrlParse`] without leaking values),
+    /// so a Unix socket directory can be written as `postgresql://%2Fvar%2Frun%2Fpostgresql/db`.
+    /// Every query parameter must be `key=value`; a bare key returns [`Error::UrlParse`].
     ///
     /// Matching `libpq`, query parameter names are strictly lowercase and fail closed:
     /// non-lowercase variants (such as `SSLMODE` or `sslMode`), valid-in-`libpq` but unsupported
     /// parameters (such as `sslcert`, `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`, `host`,
-    /// `passfile`, `service`), and unrecognized query parameters all return distinct
-    /// [`Error::UrlParse`] errors instead of being silently ignored (configure advanced options
-    /// via [`Self::from_config`] or [`Self::from_config_with_tls`]).
+    /// `passfile`, `service`, `ssl`, `min_protocol_version`), and unrecognized query parameters all
+    /// return distinct [`Error::UrlParse`] errors instead of being silently ignored (configure
+    /// advanced options via [`Self::from_config`] or [`Self::from_config_with_tls`]).
     ///
     /// # TLS behavior (compared with `libpq`)
     ///
@@ -2474,7 +2500,7 @@ mod tests {
         }
 
         // Completely unknown / misspelled query parameters fail closed with a distinct error
-        for unknown in ["ssl_mode=verify-full", "ssl=true", "unknown=ignored"] {
+        for unknown in ["ssl_mode=verify-full", "unknown=ignored"] {
             let url = format!("postgres://alice:secret@localhost:5432/app_db?{unknown}");
             let err = parse_url_to_config(&url)
                 .expect_err("unknown query parameter must fail closed with UrlParse");
@@ -2492,6 +2518,9 @@ mod tests {
             "sslcompression=0",
             "require_auth=scram-sha-256",
             "client_encoding=UTF8",
+            "ssl=true",
+            "min_protocol_version=3.2",
+            "max_protocol_version=3.2",
         ] {
             let url = format!("postgres://alice:secret@localhost:5432/app_db?{unsupported}");
             let err = parse_url_to_config(&url)
@@ -2642,6 +2671,103 @@ mod tests {
             assert!(
                 !err.to_string().contains("secret"),
                 "UrlParse must not leak password value: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_url_hostaddr_without_host_uses_address_as_host() {
+        // Like libpq, hostaddr alone is enough: it becomes the host (also used for TLS
+        // verification) instead of leaving deadpool to add its default Unix socket hosts.
+        let parsed = parse_url_to_config("postgres:///app_db?hostaddr=192.0.2.10&user=u").unwrap();
+        assert_eq!(parsed.config.host.as_deref(), Some("192.0.2.10"));
+        let pg_cfg = build_pg_config_with_extras(&parsed.config, &parsed.pg_extras).unwrap();
+        assert_eq!(
+            pg_cfg.get_hosts(),
+            &[tokio_postgres::config::Host::Tcp("192.0.2.10".to_string())]
+        );
+        assert_eq!(
+            pg_cfg.get_hostaddrs(),
+            &["192.0.2.10".parse::<std::net::IpAddr>().unwrap()]
+        );
+
+        // A host in the authority still wins (hostaddr is only the address to connect to)
+        let both =
+            parse_url_to_config("postgres://db.example.com/app_db?hostaddr=192.0.2.10").unwrap();
+        assert_eq!(both.config.host.as_deref(), Some("db.example.com"));
+    }
+
+    #[test]
+    fn test_parse_url_percent_decodes_host_and_unix_socket_directory() {
+        let socket = parse_url_to_config("postgresql://%2Fvar%2Frun%2Fpostgresql/app_db").unwrap();
+        assert_eq!(socket.config.host.as_deref(), Some("/var/run/postgresql"));
+        #[cfg(unix)]
+        {
+            let pg_cfg = build_pg_config_with_extras(&socket.config, &socket.pg_extras).unwrap();
+            assert_eq!(
+                pg_cfg.get_hosts(),
+                &[tokio_postgres::config::Host::Unix(PathBuf::from(
+                    "/var/run/postgresql"
+                ))]
+            );
+        }
+
+        let dashed = parse_url_to_config("postgres://db%2Dprimary.internal:5432/app_db").unwrap();
+        assert_eq!(dashed.config.host.as_deref(), Some("db-primary.internal"));
+
+        assert!(matches!(
+            parse_url_to_config("postgres://bad%ZZhost/app_db"),
+            Err(Error::UrlParse(_))
+        ));
+    }
+
+    #[test]
+    fn test_parse_url_rejects_query_parameter_without_equals() {
+        // libpq rejects these; treating them as empty values would silently clear credentials
+        for bare in ["user", "password", "sslmode", "application_name"] {
+            let url = format!("postgres://alice:secret@localhost:5432/app_db?{bare}");
+            let err = parse_url_to_config(&url).expect_err("parameter without '=' must fail");
+            let msg = err.to_string();
+            assert!(
+                matches!(err, Error::UrlParse(_)) && msg.contains("missing '='"),
+                "expected missing '=' UrlParse for {bare}, got: {msg}"
+            );
+            assert!(!msg.contains("secret"), "must not leak the password: {msg}");
+        }
+
+        // Empty segments (`&&`, trailing `&`) are still skipped
+        let parsed = parse_url_to_config(
+            "postgres://u:p@localhost:5432/db?sslmode=disable&&application_name=app&",
+        )
+        .unwrap();
+        assert_eq!(parsed.config.application_name.as_deref(), Some("app"));
+    }
+
+    #[test]
+    fn test_parse_url_fallback_application_name_is_order_independent() {
+        for (query, expected) in [
+            ("fallback_application_name=fb&application_name=", Some("fb")),
+            ("application_name=&fallback_application_name=fb", Some("fb")),
+            (
+                "fallback_application_name=fb&application_name=app",
+                Some("app"),
+            ),
+            (
+                "application_name=app&fallback_application_name=fb",
+                Some("app"),
+            ),
+            (
+                "fallback_application_name=fb&fallback_application_name=",
+                None,
+            ),
+            ("application_name=app&application_name=", None),
+        ] {
+            let parsed =
+                parse_url_to_config(&format!("postgres://u:p@localhost:5432/db?{query}")).unwrap();
+            assert_eq!(
+                parsed.config.application_name.as_deref(),
+                expected,
+                "query: {query}"
             );
         }
     }

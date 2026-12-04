@@ -96,6 +96,14 @@ pub trait Executor: Send + Sync {
 /// require `TransactionalExecutor` so that an unexpected [`Error::TooManyRows`] leaves the
 /// caller inside a transaction that can be rolled back instead of silently committing
 /// multi-row changes under autocommit. Outside a transaction, use `returning_all`.
+///
+/// # Implementing for your own types
+///
+/// The trait is not sealed: downstream crates may implement it for their own executor
+/// wrappers, for example a repository type that holds a `&Transaction<'_>` and forwards to it.
+/// Implement it only when every query sent through the type runs inside an open transaction or
+/// savepoint. Implementing it for a type that can run in autocommit mode (a pool, a plain
+/// connection, or a wrapper that may hold either) removes the guarantee described above.
 pub trait TransactionalExecutor: Executor {}
 
 impl<T: TransactionalExecutor + ?Sized> TransactionalExecutor for &T {}

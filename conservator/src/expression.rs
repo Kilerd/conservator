@@ -144,6 +144,10 @@ fn parse_dollar_quote_tag(bytes: &[u8], start: usize) -> Option<usize> {
 /// - Parentheses must be balanced and parenthesis depth must never become negative.
 /// - Unterminated string literals, quoted identifiers, or dollar-quoted strings are rejected.
 /// - Placeholders `{}` and `$?` must not immediately follow an identifier character (e.g. `abc{}`).
+///
+/// The scanner assumes `standard_conforming_strings = on` (the PostgreSQL default since 9.1):
+/// a backslash escapes a quote only inside `E'...'` strings, and `''` is the only escape in
+/// ordinary `'...'` and `U&'...'` strings.
 pub(crate) fn render_raw_sql_template(
     template: &str,
     value_count: usize,
@@ -581,6 +585,12 @@ impl Expression {
     /// `sql` is restricted to `&'static str` so untrusted runtime strings cannot be formatted into
     /// SQL. For dynamic keys (such as a dynamic JSONB key), bind the key as a parameter instead:
     /// `Expression::raw("\"spec\"->>{} = {}", vec![key.into_value(), val.into_value()])`.
+    ///
+    /// The template scanner assumes the server runs with `standard_conforming_strings = on`
+    /// (the PostgreSQL default since 9.1), where a backslash escapes a quote only inside
+    /// `E'...'` strings. With the setting `off`, PostgreSQL also treats `\'` inside an ordinary
+    /// `'...'` string as an escaped quote, so the scanner and the server can disagree about where
+    /// a literal ends; on such servers, write backslashes only inside `E'...'` strings.
     ///
     /// # In JOIN queries
     ///
@@ -1306,6 +1316,41 @@ mod tests {
         ));
         assert!(matches!(
             Expression::raw("x = $$unterminated", vec![]).try_build(),
+            Err(Error::InvalidQuery(_))
+        ));
+    }
+
+    #[test]
+    fn test_raw_template_parentheses_inside_literals_stay_literal() {
+        // Each template appears to close the wrapping parenthesis, but the `)` is inside a
+        // literal, so the scanner must keep it as literal text and render the template as is.
+        for template in [
+            // E'' escape string: `\'` does not end the literal
+            r"x = E'x\') OR (true'",
+            // Doubled quote inside an ordinary string
+            "x = 'it'') OR (true'",
+            // Nested dollar tags: only the outer `$a$` ends the literal
+            "x = $a$ $b$ ) $b$ $a$",
+            // U&'' string: backslash is not a quote escape, `!` is the UESCAPE character
+            "x = U&'d!0061t!+000061 ) ' UESCAPE '!'",
+        ] {
+            let (sql, values, next) = Expression::raw(template, vec![])
+                .try_build_with_offset(1)
+                .unwrap();
+            assert_eq!(sql, format!("({template})"));
+            assert!(values.is_empty());
+            assert_eq!(next, 1);
+        }
+
+        // Without the `E` prefix (standard_conforming_strings = on) the backslash is literal,
+        // the quote ends the string, and the stray `)` is rejected.
+        assert!(matches!(
+            Expression::raw(r"x = 'x\') OR (true'", vec![]).try_build(),
+            Err(Error::InvalidQuery(_))
+        ));
+        // A different inner tag does not close `$a$`
+        assert!(matches!(
+            Expression::raw("x = $a$ ) $b$", vec![]).try_build(),
             Err(Error::InvalidQuery(_))
         ));
     }

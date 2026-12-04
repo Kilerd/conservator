@@ -39,11 +39,15 @@ use conservator::PooledConnection;
 // keepalives_idle, keepalives_interval, keepalives_count/keepalives_retries,
 // target_session_attrs=any|read-write|read-only, load_balance_hosts=disable|random, hostaddr,
 // user/password/dbname/port query overrides, gssencmode=disable, sslsni=1.
-// IPv6 literal hosts (`[::1]`) are stripped of brackets automatically.
+// IPv6 literal hosts (`[::1]`) are stripped of brackets automatically. The host is percent-decoded,
+// so postgresql://%2Fvar%2Frun%2Fpostgresql/db names a Unix socket directory. hostaddr without a host
+// in the authority becomes the host. fallback_application_name applies whenever application_name is
+// absent or empty, in any order. A query parameter without `=` (e.g. `?user`) is an Error::UrlParse.
 // Non-lowercase keys (e.g. SSLMODE / sslMode), valid-in-libpq but unsupported params (sslcert, sslkey,
-// sslpassword, sslcrl, sslcrldir, host, passfile, service, etc.), and unrecognized keys return distinct
-// Error::UrlParse errors (use from_config / from_config_with_tls instead). User, password, dbname, and
-// query keys/values are percent-decoded per RFC 3986 (+ preserved literally; encode literal % as %25).
+// sslpassword, sslcrl, sslcrldir, host, passfile, service, ssl, min/max_protocol_version, etc.), and
+// unrecognized keys return distinct Error::UrlParse errors (use from_config / from_config_with_tls
+// instead). User, password, dbname, host, and query keys/values are percent-decoded per RFC 3986
+// (+ preserved literally; encode literal % as %25).
 // PooledConnection implements Clone (cheap Arc clone for shared app state) and credential-safe Debug.
 let pool = PooledConnection::from_url("postgres://user:pass@localhost:5432/db")?;
 

@@ -163,6 +163,36 @@ async fn test_from_url_percent_decoded_credentials_and_dbname() {
     assert_eq!(current_db, "my db-1");
 }
 
+#[tokio::test]
+async fn test_from_url_options_fallback_application_name_and_hostaddr_reach_server() {
+    let port = plain_postgres().get_host_port_ipv4(5432);
+
+    // `options` is sent as startup options, and `fallback_application_name` is used when
+    // `application_name` is absent.
+    let pool = PooledConnection::from_url(&format!(
+        "postgres://postgres:postgres@127.0.0.1:{port}/postgres\
+         ?options=-c%20search_path%3Dconservator_options_it\
+         &fallback_application_name=conservator_fallback_it"
+    ))
+    .unwrap();
+    let search_path: String = pool.query_scalar("SHOW search_path", &[]).await.unwrap();
+    assert_eq!(search_path, "conservator_options_it");
+    let app_name: String = pool
+        .query_scalar("SHOW application_name", &[])
+        .await
+        .unwrap();
+    assert_eq!(app_name, "conservator_fallback_it");
+
+    // `hostaddr` without a host in the authority connects to that address
+    let pool = PooledConnection::from_url(&format!(
+        "postgres:///postgres?hostaddr=127.0.0.1&port={port}\
+         &user=postgres&password=postgres&sslmode=disable"
+    ))
+    .unwrap();
+    let val: i32 = pool.query_scalar("SELECT 1", &[]).await.unwrap();
+    assert_eq!(val, 1);
+}
+
 #[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
 mod rustls_tests {
     use super::*;
