@@ -1,6 +1,7 @@
 //! Integration tests for `PooledConnection::from_url_with_pool_config`: the pool size, wait
 //! timeout, and recycling method passed alongside a URL take effect on a real PostgreSQL server;
-//! and for `Connection::discard`, which closes a connection instead of returning it to the pool.
+//! and for `Connection::discard`, which takes a connection out of the pool for good (the slot is
+//! free at once; the session ends once no reply is pending on it).
 
 use conservator::{Connection, Error, Executor, PooledConnection};
 use deadpool_postgres::{
@@ -196,6 +197,83 @@ async fn test_discard_frees_the_slot_of_a_full_pool() {
 }
 
 #[tokio::test]
+async fn test_discard_with_a_commit_in_flight_frees_the_slot_but_the_commit_still_applies() {
+    let pool = PooledConnection::from_url_with_pool_config(
+        &database_url(),
+        PoolConfig::new(2),
+        ManagerConfig::default(),
+    )
+    .unwrap();
+    // A deferred constraint trigger that sleeps 1s: COMMIT takes about 1s on the server.
+    let table = format!("discard_slow_commit_{}", uuid::Uuid::new_v4().simple());
+    pool.get()
+        .await
+        .unwrap()
+        .client()
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id INT);
+             CREATE FUNCTION {table}_sleep() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 PERFORM pg_sleep(1);
+                 RETURN NULL;
+             END $$;
+             CREATE CONSTRAINT TRIGGER {table}_slow_commit AFTER INSERT ON {table}
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {table}_sleep();"
+        ))
+        .await
+        .unwrap();
+
+    let mut conn = pool.get().await.unwrap();
+    let pid = backend_pid(&conn).await;
+    let tx = conn.begin().await.unwrap();
+    tx.execute(&format!("INSERT INTO {table} VALUES (1)"), &[])
+        .await
+        .unwrap();
+    let outcome = tokio::time::timeout(Duration::from_millis(100), tx.commit()).await;
+    assert!(outcome.is_err(), "COMMIT must still be running after 100ms");
+
+    let size = pool.pool().status().size;
+    conn.discard();
+    let discarded_at = std::time::Instant::now();
+    // The slot is free at once...
+    assert_eq!(pool.pool().status().size, size - 1);
+    let other = tokio::time::timeout(Duration::from_millis(500), pool.get())
+        .await
+        .expect("get() does not wait for the discarded session")
+        .unwrap();
+    assert_ne!(backend_pid(&other).await, pid);
+    // ...but the discarded session is still on the server, completing its COMMIT.
+    let alive: i64 = other
+        .query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE pid = $1",
+            &[&pid],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        alive, 1,
+        "the session stays open until its COMMIT is answered"
+    );
+    drop(other);
+
+    wait_until_session_ends(&pool, pid).await;
+    let lived = discarded_at.elapsed();
+    assert!(
+        lived >= Duration::from_millis(500),
+        "the session ended {lived:?} after the discard, before its COMMIT could finish"
+    );
+    // The COMMIT whose wait was abandoned was applied: its outcome was unknown, not rolled back.
+    let rows: i64 = pool
+        .get()
+        .await
+        .unwrap()
+        .query_scalar(&format!("SELECT count(*) FROM {table}"), &[])
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
+#[tokio::test]
 async fn test_discard_ends_an_open_transaction_on_the_server() {
     let pool = PooledConnection::from_url_with_pool_config(
         &database_url(),
@@ -218,7 +296,8 @@ async fn test_discard_ends_an_open_transaction_on_the_server() {
     tx.execute(&format!("INSERT INTO {table} VALUES (1)"), &[])
         .await
         .unwrap();
-    // As if the transaction's COMMIT had been abandoned mid-flight: no ROLLBACK is sent.
+    // Abandoned without COMMIT or ROLLBACK, so nothing is in flight when the connection is
+    // discarded: the session closes right away.
     std::mem::forget(tx);
     conn.discard();
     wait_until_session_ends(&pool, pid).await;

@@ -2036,18 +2036,32 @@ impl Connection {
         &mut self.client
     }
 
-    /// Close this connection instead of returning it to the pool.
+    /// Take this connection out of the pool for good instead of returning it.
     ///
     /// A dropped [`Connection`] goes back to the pool and is handed to the next caller of
-    /// [`PooledConnection::get`]. `discard` takes it out of the pool for good
-    /// (`deadpool::managed::Object::take`) and drops it, which ends the session: PostgreSQL
-    /// rolls back any transaction still open on it. The pool's `status().size` drops by one,
-    /// so the slot is free at once, and a later `get()` opens a new connection when needed.
+    /// [`PooledConnection::get`]. `discard` takes it out of the pool
+    /// (`deadpool::managed::Object::take`) and drops it:
     ///
-    /// Use it when the session's state can no longer be trusted, so that it must not be
-    /// reused: for example a `COMMIT` that got no reply in time. Its outcome is unknown, and
-    /// the server may still be working on it; the next caller would otherwise wait on that
-    /// work, or inherit a session in an unknown state.
+    /// - **The pool slot is free at once** and the connection is never handed out again: the
+    ///   pool's `status().size` drops by one, and a later `get()` opens a new connection.
+    /// - **The session ends only once no reply is pending on it.** With nothing in flight, the
+    ///   connection is closed right away and PostgreSQL rolls back any transaction still open
+    ///   on it. If a statement is still awaiting its reply (such as a `COMMIT` whose wait was
+    ///   abandoned), the socket stays open in the background until that reply arrives or the
+    ///   connection fails, and the server completes that statement normally: **a `COMMIT`
+    ///   that timed out may still be applied**, so treat its outcome as unknown, never as
+    ///   rolled back.
+    /// - Until such a session ends, the process may hold more server connections than the
+    ///   pool's `max_size`.
+    ///
+    /// Use it when the session must not be reused: for example a `COMMIT` that got no reply
+    /// in time, whose outcome is unknown and which the server may still be working on; the
+    /// next caller would otherwise wait on that work, or inherit a session in an unknown state.
+    ///
+    /// A [`Transaction`] borrows the connection, so it must be finished (committed, rolled
+    /// back, dropped, or its `commit()` / `rollback()` future dropped) before `discard` can be
+    /// called; dropping an unfinished transaction queues a `ROLLBACK`, and the session then
+    /// ends once that is answered.
     ///
     /// # Example
     ///
@@ -2064,11 +2078,24 @@ impl Connection {
     /// match outcome {
     ///     Ok(committed) => committed?,
     ///     Err(_elapsed) => {
-    ///         // No reply to COMMIT: it may or may not have been applied. Close the session
-    ///         // rather than give it to the next caller, and report the outcome as unknown.
+    ///         // No reply to COMMIT: it may still be applied. Never hand this session to the
+    ///         // next caller, and report the outcome as unknown (not as rolled back).
     ///         conn.discard();
     ///     }
     /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The borrow rules enforce the order: discarding while a transaction is alive does not
+    /// compile.
+    ///
+    /// ```compile_fail
+    /// # async fn example(pool: &conservator::PooledConnection) -> Result<(), conservator::Error> {
+    /// let mut conn = pool.get().await?;
+    /// let tx = conn.begin().await?;
+    /// conn.discard(); // `conn` is still borrowed by `tx`
+    /// tx.commit().await?;
     /// # Ok(())
     /// # }
     /// ```
