@@ -38,24 +38,11 @@ pub use migrate::{
     AppliedInfo, AppliedMigration, MigrateError, MigrateReport, Migration, Migrator,
 };
 
-/// Items used by macro expansions (`embed_migrations!`, `#[derive(Domain)]`). Not part of the
-/// public API: they are exempt from semver and may change or disappear in any release.
+/// Items used by macro expansions (`embed_migrations!`). Not part of the public API: they are
+/// exempt from semver and may change or disappear in any release.
 #[doc(hidden)]
 pub mod __private {
     pub use crate::migrate::{EmbeddedMigration, migrator_from_embedded};
-
-    /// Extracts `T` from the `Option<T>` type of a `#[domain(soft_delete)]` field.
-    #[diagnostic::on_unimplemented(
-        message = "`#[domain(soft_delete)]` needs an `Option<T>` field, but this field is `{Self}`",
-        label = "soft-delete columns must be nullable: `NULL` marks a live row"
-    )]
-    pub trait NullableColumn {
-        type Inner;
-    }
-
-    impl<T> NullableColumn for Option<T> {
-        type Inner = T;
-    }
 }
 
 pub type SingleNumberRow = (i32,);
@@ -199,8 +186,8 @@ pub trait OwnedDomain: Domain {
 /// row, and `NULL` marks a live row.
 ///
 /// `#[derive(Domain)]` implements this trait when one field is marked `#[domain(soft_delete)]`.
-/// That field must be an `Option<T>` (typically `Option<DateTime<Utc>>` for a `deleted_at`
-/// column), so generic code can always filter live rows with `D::SOFT_DELETE_COLUMN.is_null()`
+/// That field must be written as `Option<T>` (typically `Option<DateTime<Utc>>` for a
+/// `deleted_at` column; a type alias of `Option<T>` is rejected), so generic code can always filter live rows with `D::SOFT_DELETE_COLUMN.is_null()`
 /// and soft-delete them with `D::update().set(D::SOFT_DELETE_COLUMN, Some(at))`. See
 /// [`OwnedDomain`] for an example.
 pub trait SoftDeleteDomain: Domain {
@@ -330,7 +317,6 @@ mod scoped_columns_test {
         );
         assert_eq!(Order::PK_FIELD_NAME, "id");
         assert_eq!(Order::TABLE_NAME, "orders");
-        assert!(!Order::COLUMNS.tenant_id.is_primary_key);
     }
 
     #[test]

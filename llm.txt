@@ -142,7 +142,7 @@ pub struct Order {
     #[domain(owner)]                         // -> impl OwnedDomain (Owner = Uuid)
     pub tenant_id: Uuid,
     #[domain(soft_delete)]                   // -> impl SoftDeleteDomain (DeletedAt = DateTime<Utc>)
-    pub deleted_at: Option<DateTime<Utc>>,   // must be Option<T>; NULL = live row
+    pub deleted_at: Option<DateTime<Utc>>,   // must be written as Option<T>; NULL = live row
 }
 
 fn scoped<D: OwnedDomain + SoftDeleteDomain>(owner: D::Owner) -> SelectBuilder<D> {

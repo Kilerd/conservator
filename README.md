@@ -177,8 +177,8 @@ let live_orders = scoped::<Order>(tenant_id).all(&pool).await?;
 ```
 
 Rules: at most one `owner` and one `soft_delete` field per entity, not on the same field; the owner
-column may be the primary key; the soft-delete field must be `Option<T>` (any other type is a
-compile error) and cannot be the primary key. Entities without these attributes do not implement
+column may be the primary key; the soft-delete field must be written as `Option<T>` (any other
+type, including a type alias, is a compile error) and cannot be the primary key. Entities without these attributes do not implement
 the traits, so passing them to such generic code fails to compile. The existing
 `find_by_pk` / `fetch_all` / `delete_by_pk` / `save` methods do not add these filters.
 

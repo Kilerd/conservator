@@ -1,7 +1,7 @@
 use darling::{FromDeriveInput, FromField};
 use itertools::Itertools;
 use proc_macro2::Span;
-use quote::{quote, quote_spanned};
+use quote::quote;
 use syn::spanned::Spanned;
 use syn::{DeriveInput, parse2};
 
@@ -48,6 +48,28 @@ fn single_marked_field(
         found = Some((ident, field.ty.clone(), field.primary_key == Some(true)));
     }
     Ok(found)
+}
+
+/// `Option<T>` 字段类型中的 `T`（按语法识别 `Option<T>` / `std::option::Option<T>` 等写法）
+fn option_inner_type(ty: &syn::Type) -> Option<&syn::Type> {
+    let syn::Type::Path(type_path) = ty else {
+        return None;
+    };
+    if type_path.qself.is_some() {
+        return None;
+    }
+    let segment = type_path.path.segments.last()?;
+    if segment.ident != "Option" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return None;
+    };
+    let mut type_args = args.args.iter();
+    match (type_args.next(), type_args.next()) {
+        (Some(syn::GenericArgument::Type(inner)), None) => Some(inner),
+        _ => None,
+    }
 }
 
 fn update_sql(table_name: &str, primary_field_name: &str, non_pk_fields: &[syn::Ident]) -> String {
@@ -128,6 +150,13 @@ pub(crate) fn handler(
         |field| field.soft_delete,
         "multiple #[domain(soft_delete)] fields; mark exactly one soft-delete column",
     )?;
+    let soft_delete_inner_ty = match &soft_delete_field {
+        Some((_, field_ty, _)) => Some(option_inner_type(field_ty).cloned().ok_or((
+            field_ty.span(),
+            "#[domain(soft_delete)] needs a field written as `Option<T>`: `NULL` marks a live row",
+        ))?),
+        None => None,
+    };
 
     let non_pk_field_names = fields
         .fields
@@ -207,21 +236,20 @@ pub(crate) fn handler(
         }
     });
 
-    // `#[domain(soft_delete)]` → `impl SoftDeleteDomain`；字段类型不是 `Option<T>` 时报错指向该字段类型
-    let soft_delete_impl = soft_delete_field.map(|(field_ident, field_ty, is_pk)| {
-        let field_name = field_ident.to_string();
-        let deleted_at = quote_spanned! {field_ty.span()=>
-            <#field_ty as ::conservator::__private::NullableColumn>::Inner
-        };
-        quote! {
-            impl ::conservator::SoftDeleteDomain for #ident {
-                type DeletedAt = #deleted_at;
+    // `#[domain(soft_delete)]` → `impl SoftDeleteDomain`（`DeletedAt` 是 `Option<T>` 里的 `T`）
+    let soft_delete_impl = soft_delete_field.zip(soft_delete_inner_ty).map(
+        |((field_ident, field_ty, is_pk), inner_ty)| {
+            let field_name = field_ident.to_string();
+            quote! {
+                impl ::conservator::SoftDeleteDomain for #ident {
+                    type DeletedAt = #inner_ty;
 
-                const SOFT_DELETE_COLUMN: ::conservator::Field<::core::option::Option<Self::DeletedAt>> =
-                    ::conservator::Field::new(#field_name, #table_name, #is_pk);
+                    const SOFT_DELETE_COLUMN: ::conservator::Field<#field_ty> =
+                        ::conservator::Field::new(#field_name, #table_name, #is_pk);
+                }
             }
-        }
-    });
+        },
+    );
 
     // 生成 FromRow 的字段名
     let field_idents: Vec<_> = all_fields

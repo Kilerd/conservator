@@ -1,0 +1,28 @@
+error[E0277]: the trait bound `Tag: OwnedDomain` is not satisfied
+  --> tests/fail/domain_owner_missing.rs:17:24
+   |
+17 |     let _ = owned_by::<Tag>(1);
+   |                        ^^^ unsatisfied trait bound
+   |
+help: the trait `OwnedDomain` is not implemented for `Tag`
+  --> tests/fail/domain_owner_missing.rs:6:1
+   |
+ 6 | pub struct Tag {
+   | ^^^^^^^^^^^^^^
+note: required by a bound in `owned_by`
+  --> tests/fail/domain_owner_missing.rs:12:16
+   |
+12 | fn owned_by<D: OwnedDomain>(owner: D::Owner) -> Expression {
+   |                ^^^^^^^^^^^ required by this bound in `owned_by`
+
+error[E0277]: the trait bound `Tag: OwnedDomain` is not satisfied
+  --> tests/fail/domain_owner_missing.rs:17:29
+   |
+17 |     let _ = owned_by::<Tag>(1);
+   |                             ^ unsatisfied trait bound
+   |
+help: the trait `OwnedDomain` is not implemented for `Tag`
+  --> tests/fail/domain_owner_missing.rs:6:1
+   |
+ 6 | pub struct Tag {
+   | ^^^^^^^^^^^^^^
