@@ -344,6 +344,61 @@ struct ParsedUrlConfig {
     ssl_root_cert: Option<SslRootCert>,
 }
 
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode an RFC 3986 URL component (`username`, `password`, or `dbname`).
+///
+/// Unlike form-urlencoded query values, `+` is preserved literally. Rejects malformed `%`
+/// escapes, decoded NUL bytes, and invalid UTF-8 without echoing the raw component value so
+/// credentials are never leaked into error messages.
+fn percent_decode_url_component(raw: &str, component: &str) -> Result<String, Error> {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let byte = if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(Error::UrlParse(format!(
+                    "invalid percent-encoding in URL {component}"
+                )));
+            }
+            let hi = decode_hex_nibble(bytes[i + 1]).ok_or_else(|| {
+                Error::UrlParse(format!("invalid percent-encoding in URL {component}"))
+            })?;
+            let lo = decode_hex_nibble(bytes[i + 2]).ok_or_else(|| {
+                Error::UrlParse(format!("invalid percent-encoding in URL {component}"))
+            })?;
+            i += 3;
+            (hi << 4) | lo
+        } else {
+            let b = bytes[i];
+            i += 1;
+            b
+        };
+
+        if byte == 0 {
+            return Err(Error::UrlParse(format!(
+                "URL {component} must not contain NUL bytes"
+            )));
+        }
+        decoded.push(byte);
+    }
+
+    String::from_utf8(decoded).map_err(|_| {
+        Error::UrlParse(format!(
+            "URL {component} is not valid UTF-8 after percent-decoding"
+        ))
+    })
+}
+
 fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
     let parsed_url = url::Url::parse(url).map_err(|e| Error::UrlParse(e.to_string()))?;
 
@@ -357,15 +412,18 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
     }
 
     if !parsed_url.username().is_empty() {
-        config.user = Some(parsed_url.username().to_string());
+        config.user = Some(percent_decode_url_component(
+            parsed_url.username(),
+            "username",
+        )?);
     }
     if let Some(password) = parsed_url.password() {
-        config.password = Some(password.to_string());
+        config.password = Some(percent_decode_url_component(password, "password")?);
     }
 
     let path = parsed_url.path().trim_start_matches('/');
     if !path.is_empty() {
-        config.dbname = Some(path.to_string());
+        config.dbname = Some(percent_decode_url_component(path, "dbname")?);
     }
 
     let mut parsed_ssl_mode: Option<SslMode> = None;
@@ -457,7 +515,35 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
                     config.connect_timeout = None;
                 }
             }
-            _ => {}
+            other => {
+                let lower = other.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "sslmode"
+                        | "sslrootcert"
+                        | "sslnegotiation"
+                        | "channel_binding"
+                        | "application_name"
+                        | "connect_timeout"
+                        | "sslcert"
+                        | "sslkey"
+                        | "sslpassword"
+                        | "sslcrl"
+                        | "sslcrldir"
+                        | "host"
+                ) {
+                    return Err(Error::UrlParse(format!(
+                        "invalid query parameter '{other}': PostgreSQL URI parameter names are \
+                         case-sensitive (use lowercase '{lower}')"
+                    )));
+                }
+                return Err(Error::UrlParse(format!(
+                    "unsupported query parameter '{other}' in PostgreSQL connection URL \
+                     (supported: sslmode, sslrootcert, sslnegotiation, channel_binding, \
+                     application_name, connect_timeout; use `from_config` or \
+                     `from_config_with_tls` for other options)"
+                )));
+            }
         }
     }
 
@@ -853,10 +939,16 @@ impl PooledConnection {
     /// - `application_name`: PostgreSQL session application name
     /// - `connect_timeout`: connection timeout in seconds (`0` disables timeout, matching `libpq`)
     ///
-    /// Unsupported `libpq` security/routing parameters (`sslcert`, `sslkey`, `sslpassword`,
-    /// `sslcrl`, `sslcrldir`, `host`) return [`Error::UrlParse`] instead of being silently
-    /// ignored (configure custom TLS/Unix sockets via [`Self::from_config`] or
-    /// [`Self::from_config_with_tls`]); other unrecognized parameters are ignored.
+    /// Percent-encoded `username`, `password`, and `dbname` components in the URL are decoded
+    /// per RFC 3986 (`+` is preserved literally; malformed escapes, NUL bytes, or non-UTF-8
+    /// sequences return [`Error::UrlParse`]).
+    ///
+    /// Matching `libpq`, query parameter names are strictly lowercase and fail closed:
+    /// non-lowercase variants (such as `SSLMODE` or `sslMode`), unsupported `libpq`
+    /// security/routing parameters (`sslcert`, `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`,
+    /// `host`), and unrecognized query parameters all return [`Error::UrlParse`] instead of
+    /// being silently ignored (configure advanced options via [`Self::from_config`] or
+    /// [`Self::from_config_with_tls`]).
     ///
     /// # TLS behavior (compared with `libpq`)
     ///
@@ -897,11 +989,12 @@ impl PooledConnection {
 
     /// Create a connection pool from a PostgreSQL connection URL and a custom TLS connector.
     ///
-    /// Parses host, port, credentials, database name, `sslmode`, `sslrootcert`, `sslnegotiation`,
-    /// `channel_binding`, `application_name`, and `connect_timeout` from `url` and configures the
-    /// pool with the provided `tls` connector. Certificate verification is controlled entirely by
-    /// `tls` (so `sslrootcert` is accepted during URL parsing without enforcing `from_url`'s
-    /// `sslrootcert` + `sslmode` pairing rules; unsupported parameters such as `sslcert`,
+    /// Parses host, port, percent-decoded credentials (`user`, `password`) and database name,
+    /// `sslmode`, `sslrootcert`, `sslnegotiation`, `channel_binding`, `application_name`, and
+    /// `connect_timeout` from `url` and configures the pool with the provided `tls` connector.
+    /// Certificate verification is controlled entirely by `tls` (so `sslrootcert` is accepted
+    /// during URL parsing without enforcing `from_url`'s `sslrootcert` + `sslmode` pairing rules;
+    /// non-lowercase or unknown query parameter keys, unsupported parameters such as `sslcert`,
     /// `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`, `host`, and invalid `sslnegotiation` /
     /// `channel_binding` values still return [`Error::UrlParse`]).
     ///
@@ -1891,7 +1984,7 @@ mod tests {
         let parsed = parse_url_to_config(
             "postgres://alice:secret@db.example.com:5433/app_db\
              ?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem\
-             &application_name=my_app&connect_timeout=15&unknown=ignored",
+             &application_name=my_app&connect_timeout=15",
         )
         .unwrap();
 
@@ -1911,6 +2004,90 @@ mod tests {
         );
         assert_eq!(parsed.config.application_name.as_deref(), Some("my_app"));
         assert_eq!(parsed.config.connect_timeout, Some(Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn test_parse_url_percent_decodes_user_password_and_dbname() {
+        let parsed = parse_url_to_config(
+            "postgres://alice%40corp:p%40ss%25w0rd%3A1%2F2%233%3F4+5%206@localhost:5432/my%20db%2Fprod",
+        )
+        .unwrap();
+        assert_eq!(parsed.config.user.as_deref(), Some("alice@corp"));
+        assert_eq!(
+            parsed.config.password.as_deref(),
+            Some("p@ss%w0rd:1/2#3?4+5 6")
+        );
+        assert_eq!(parsed.config.dbname.as_deref(), Some("my db/prod"));
+
+        // UTF-8 percent-encoded credentials and empty password (normalized to None by WHATWG URL)
+        let utf8 = parse_url_to_config("postgres://user%C3%BC:@localhost:5432/db%C3%A9").unwrap();
+        assert_eq!(utf8.config.user.as_deref(), Some("userü"));
+        assert_eq!(utf8.config.password.as_deref(), None);
+        assert_eq!(utf8.config.dbname.as_deref(), Some("dbé"));
+
+        // Malformed escapes, NUL byte, and invalid UTF-8 fail with UrlParse without leaking secrets
+        for bad_url in [
+            "postgres://alice:secret%ZZ@localhost:5432/db",
+            "postgres://alice:secret%2@localhost:5432/db",
+            "postgres://alice:secret%00@localhost:5432/db",
+            "postgres://alice:secret%FF@localhost:5432/db",
+            "postgres://bad%ZZ@localhost:5432/db",
+            "postgres://alice:pw@localhost:5432/bad%ZZ",
+        ] {
+            let err = parse_url_to_config(bad_url)
+                .expect_err("malformed percent-encoding must fail with UrlParse");
+            assert!(
+                matches!(err, Error::UrlParse(_)),
+                "expected UrlParse for {bad_url}, got {err:?}"
+            );
+            assert!(
+                !err.to_string().contains("secret"),
+                "UrlParse error must not leak password material: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_url_rejects_non_lowercase_and_unknown_query_keys() {
+        // Case variants of known keys must fail closed (never silently downgrade to NoTls)
+        for (bad_key, expected_lower) in [
+            ("SSLMODE=verify-full", "sslmode"),
+            ("sslMode=require", "sslmode"),
+            ("SslRootCert=system", "sslrootcert"),
+            ("SSLNEGOTIATION=direct", "sslnegotiation"),
+            ("Channel_Binding=require", "channel_binding"),
+            ("Connect_Timeout=5", "connect_timeout"),
+            ("Application_Name=app", "application_name"),
+            ("SSLCERT=/tmp/c.pem", "sslcert"),
+            ("HOST=/var/run/postgresql", "host"),
+        ] {
+            let url = format!("postgres://alice:secret@localhost:5432/app_db?{bad_key}");
+            let err = parse_url_to_config(&url)
+                .expect_err("non-lowercase known query parameter must be rejected");
+            let msg = err.to_string();
+            assert!(
+                matches!(err, Error::UrlParse(_))
+                    && msg.contains("case-sensitive")
+                    && msg.contains(expected_lower),
+                "expected case-sensitivity UrlParse mentioning '{expected_lower}' for {bad_key}, got: {msg}"
+            );
+        }
+
+        // Completely unknown / misspelled query parameters also fail closed (matching libpq)
+        for unknown in [
+            "ssl_mode=verify-full",
+            "ssl=true",
+            "unknown=ignored",
+            "target_session_attrs=read-write",
+        ] {
+            let url = format!("postgres://alice:secret@localhost:5432/app_db?{unknown}");
+            let err = parse_url_to_config(&url)
+                .expect_err("unknown query parameter must fail closed with UrlParse");
+            assert!(
+                matches!(err, Error::UrlParse(_)),
+                "expected UrlParse for {unknown}, got {err:?}"
+            );
+        }
     }
 
     #[test]

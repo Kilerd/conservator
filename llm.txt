@@ -36,7 +36,9 @@ use conservator::PooledConnection;
 // sslnegotiation=postgres|direct (`direct` falls back to SSLRequest and requires require/verify-ca/verify-full),
 // channel_binding=disable|prefer|require, application_name=<name>, connect_timeout=<seconds> (0 disables timeout).
 // Unsupported libpq security/routing params (sslcert, sslkey, sslpassword, sslcrl, sslcrldir,
-// host) return Error::UrlParse (use from_config / from_config_with_tls instead).
+// host), non-lowercase keys (e.g. SSLMODE / sslMode), and unknown query keys all return
+// Error::UrlParse (use from_config / from_config_with_tls instead). Percent-encoded user,
+// password, and dbname URL components are decoded per RFC 3986.
 // PooledConnection implements Clone (cheap Arc clone for shared app state) and credential-safe Debug.
 let pool = PooledConnection::from_url("postgres://user:pass@localhost:5432/db")?;
 
