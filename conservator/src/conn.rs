@@ -337,11 +337,88 @@ enum SslRootCert {
     Path(PathBuf),
 }
 
+#[derive(Debug, Default)]
+struct PgConfigExtras {
+    /// Overrides `Config::target_session_attrs` when `read-only` is requested
+    /// (`deadpool-postgres` 0.14 only exposes `Any` and `ReadWrite`).
+    target_session_attrs: Option<tokio_postgres::config::TargetSessionAttrs>,
+    #[cfg(not(target_arch = "wasm32"))]
+    keepalives_interval: Option<Duration>,
+    #[cfg(not(target_arch = "wasm32"))]
+    keepalives_retries: Option<u32>,
+    tcp_user_timeout: Option<Duration>,
+}
+
 #[derive(Debug)]
 struct ParsedUrlConfig {
     config: Config,
+    pg_extras: PgConfigExtras,
     ssl_mode: Option<SslMode>,
     ssl_root_cert: Option<SslRootCert>,
+}
+
+/// Returns `true` if `key` (already lowercase) is a valid PostgreSQL `libpq` URI query
+/// parameter that `from_url` does not support (distinct from unknown/misspelled keys).
+fn is_unsupported_libpq_key(key: &str) -> bool {
+    matches!(
+        key,
+        "sslcert"
+            | "sslkey"
+            | "sslpassword"
+            | "sslcrl"
+            | "sslcrldir"
+            | "sslcertmode"
+            | "sslcompression"
+            | "ssl_min_protocol_version"
+            | "ssl_max_protocol_version"
+            | "sslkeylogfile"
+            | "host"
+            | "passfile"
+            | "service"
+            | "requirepeer"
+            | "krbsrvname"
+            | "gsslib"
+            | "gssdelegation"
+            | "require_auth"
+            | "scram_iterations"
+            | "client_encoding"
+            | "replication"
+            | "oauth_issuer"
+            | "oauth_client_id"
+            | "oauth_client_secret"
+            | "oauth_scope"
+    )
+}
+
+/// Returns `true` if `key` (already lowercase) is any recognized PostgreSQL `libpq` /
+/// `tokio-postgres` URI query parameter (supported or known-unsupported).
+fn is_known_libpq_key(key: &str) -> bool {
+    matches!(
+        key,
+        "sslmode"
+            | "sslrootcert"
+            | "sslnegotiation"
+            | "channel_binding"
+            | "application_name"
+            | "fallback_application_name"
+            | "connect_timeout"
+            | "options"
+            | "target_session_attrs"
+            | "load_balance_hosts"
+            | "keepalives"
+            | "keepalives_idle"
+            | "keepalives_interval"
+            | "keepalives_count"
+            | "keepalives_retries"
+            | "tcp_user_timeout"
+            | "user"
+            | "password"
+            | "dbname"
+            | "port"
+            | "hostaddr"
+            | "gssencmode"
+            | "sslsni"
+    ) || is_unsupported_libpq_key(key)
 }
 
 fn decode_hex_nibble(b: u8) -> Option<u8> {
@@ -403,9 +480,17 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
     let parsed_url = url::Url::parse(url).map_err(|e| Error::UrlParse(e.to_string()))?;
 
     let mut config = Config::new();
+    let mut pg_extras = PgConfigExtras::default();
 
-    if let Some(host) = parsed_url.host_str() {
-        config.host = Some(host.to_string());
+    if let Some(host) = parsed_url.host() {
+        // Strip IPv6 brackets (`[::1]` -> `::1`) via `url::Host::Ipv6` so `tokio-postgres`
+        // connects directly to IPv6 literals instead of trying to resolve `[::1]` as a hostname.
+        let host_string = match host {
+            url::Host::Domain(d) => d.to_string(),
+            url::Host::Ipv4(addr) => addr.to_string(),
+            url::Host::Ipv6(addr) => addr.to_string(),
+        };
+        config.host = Some(host_string);
     }
     if let Some(port) = parsed_url.port() {
         config.port = Some(port);
@@ -429,120 +514,378 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
     let mut parsed_ssl_mode: Option<SslMode> = None;
     let mut ssl_root_cert: Option<SslRootCert> = None;
     let mut ssl_negotiation_direct = false;
+    let mut has_explicit_application_name = false;
 
-    for (key, value) in parsed_url.query_pairs() {
-        match key.as_ref() {
-            "sslmode" => {
-                let mode = SslMode::parse(value.as_ref())?;
-                parsed_ssl_mode = Some(mode);
-                config.ssl_mode = Some(mode.into());
+    // Decode query parameters strictly per RFC 3986 percent-encoding (preserving `+` literally,
+    // matching libpq rather than `application/x-www-form-urlencoded`).
+    if let Some(raw_query) = parsed_url.query() {
+        for pair in raw_query.split('&') {
+            if pair.is_empty() {
+                continue;
             }
-            "sslrootcert" => {
-                if value.is_empty() {
-                    return Err(Error::UrlParse("sslrootcert must not be empty".to_string()));
+            let (raw_key, raw_value) = match pair.split_once('=') {
+                Some((k, v)) => (k, v),
+                None => (pair, ""),
+            };
+            let key = percent_decode_url_component(raw_key, "query parameter name")?;
+            let value =
+                percent_decode_url_component(raw_value, &format!("query parameter '{key}'"))?;
+
+            match key.as_str() {
+                "sslmode" => {
+                    let mode = SslMode::parse(&value)?;
+                    parsed_ssl_mode = Some(mode);
+                    config.ssl_mode = Some(mode.into());
                 }
-                if value.eq_ignore_ascii_case("system") {
-                    // Mapped to bundled Mozilla `webpki-roots` (unlike libpq, which reads the OS
-                    // trust store). Matching libpq, requires (and defaults omitted sslmode to)
-                    // `sslmode=verify-full`.
-                    ssl_root_cert = Some(SslRootCert::System);
-                } else {
-                    ssl_root_cert = Some(SslRootCert::Path(PathBuf::from(value.as_ref())));
+                "sslrootcert" => {
+                    if value.is_empty() {
+                        return Err(Error::UrlParse("sslrootcert must not be empty".to_string()));
+                    }
+                    if value.eq_ignore_ascii_case("system") {
+                        // Mapped to bundled Mozilla `webpki-roots` (unlike libpq, which reads the OS
+                        // trust store). Matching libpq, requires (and defaults omitted sslmode to)
+                        // `sslmode=verify-full`.
+                        ssl_root_cert = Some(SslRootCert::System);
+                    } else {
+                        ssl_root_cert = Some(SslRootCert::Path(PathBuf::from(&value)));
+                    }
                 }
-            }
-            "sslnegotiation" => match value.to_ascii_lowercase().as_str() {
-                "postgres" => {
-                    ssl_negotiation_direct = false;
-                }
-                "direct" => {
-                    // `direct` (PostgreSQL 17 ALPN direct TLS) is not exposed by
-                    // deadpool-postgres/tokio-postgres, so we fall back to standard SSLRequest
-                    // negotiation without weakening TLS certificate verification.
-                    ssl_negotiation_direct = true;
-                }
-                other => {
-                    return Err(Error::UrlParse(format!(
-                        "invalid sslnegotiation '{}': expected one of postgres, direct",
-                        other
-                    )));
-                }
-            },
-            "channel_binding" => {
-                let binding = match value.to_ascii_lowercase().as_str() {
-                    "disable" => deadpool_postgres::ChannelBinding::Disable,
-                    "prefer" => deadpool_postgres::ChannelBinding::Prefer,
-                    "require" => deadpool_postgres::ChannelBinding::Require,
+                "sslnegotiation" => match value.to_ascii_lowercase().as_str() {
+                    "postgres" => {
+                        ssl_negotiation_direct = false;
+                    }
+                    "direct" => {
+                        // `direct` (PostgreSQL 17 ALPN direct TLS) is not exposed by
+                        // deadpool-postgres/tokio-postgres, so we fall back to standard SSLRequest
+                        // negotiation without weakening TLS certificate verification.
+                        ssl_negotiation_direct = true;
+                    }
                     other => {
                         return Err(Error::UrlParse(format!(
-                            "invalid channel_binding '{}': expected one of disable, prefer, require",
+                            "invalid sslnegotiation '{}': expected one of postgres, direct",
                             other
                         )));
                     }
-                };
-                config.channel_binding = Some(binding);
-            }
-            "sslcert" | "sslkey" | "sslpassword" | "sslcrl" | "sslcrldir" => {
-                return Err(Error::UrlParse(format!(
-                    "query parameter '{}' is not supported by from_url or from_url_with_tls; \
-                     remove it from the URL and configure TLS via `from_config_with_tls` instead",
-                    key
-                )));
-            }
-            "host" => {
-                return Err(Error::UrlParse(
-                    "query parameter 'host' (Unix sockets / multi-host) is not supported by \
-                     from_url or from_url_with_tls; use `from_config` or `from_config_with_tls` \
-                     instead"
-                        .to_string(),
-                ));
-            }
-            "application_name" => {
-                if !value.is_empty() {
-                    config.application_name = Some(value.into_owned());
+                },
+                "channel_binding" => {
+                    let binding = match value.to_ascii_lowercase().as_str() {
+                        "disable" => deadpool_postgres::ChannelBinding::Disable,
+                        "prefer" => deadpool_postgres::ChannelBinding::Prefer,
+                        "require" => deadpool_postgres::ChannelBinding::Require,
+                        other => {
+                            return Err(Error::UrlParse(format!(
+                                "invalid channel_binding '{}': expected one of disable, prefer, require",
+                                other
+                            )));
+                        }
+                    };
+                    config.channel_binding = Some(binding);
                 }
-            }
-            "connect_timeout" => {
-                let secs = value.parse::<u64>().map_err(|_| {
-                    Error::UrlParse(format!(
-                        "invalid connect_timeout '{}': expected non-negative integer seconds",
-                        value
-                    ))
-                })?;
-                if secs > 0 {
-                    config.connect_timeout = Some(Duration::from_secs(secs));
-                } else {
-                    // Matching libpq and tokio-postgres, connect_timeout=0 disables timeout.
-                    config.connect_timeout = None;
+                "application_name" => {
+                    if value.is_empty() {
+                        config.application_name = None;
+                        has_explicit_application_name = false;
+                    } else {
+                        config.application_name = Some(value);
+                        has_explicit_application_name = true;
+                    }
                 }
-            }
-            other => {
-                let lower = other.to_ascii_lowercase();
-                if matches!(
-                    lower.as_str(),
-                    "sslmode"
-                        | "sslrootcert"
-                        | "sslnegotiation"
-                        | "channel_binding"
-                        | "application_name"
-                        | "connect_timeout"
-                        | "sslcert"
-                        | "sslkey"
-                        | "sslpassword"
-                        | "sslcrl"
-                        | "sslcrldir"
-                        | "host"
-                ) {
+                "fallback_application_name" => {
+                    if !has_explicit_application_name && !value.is_empty() {
+                        config.application_name = Some(value);
+                    }
+                }
+                "options" => {
+                    if value.is_empty() {
+                        config.options = None;
+                    } else {
+                        config.options = Some(value);
+                    }
+                }
+                "connect_timeout" => {
+                    let secs = value.parse::<u64>().map_err(|_| {
+                        Error::UrlParse(format!(
+                            "invalid connect_timeout '{}': expected non-negative integer seconds",
+                            value
+                        ))
+                    })?;
+                    if secs > 0 {
+                        config.connect_timeout = Some(Duration::from_secs(secs));
+                    } else {
+                        // Matching libpq and tokio-postgres, connect_timeout=0 disables timeout.
+                        config.connect_timeout = None;
+                    }
+                }
+                "tcp_user_timeout" => {
+                    let ms = value.parse::<u64>().map_err(|_| {
+                        Error::UrlParse(format!(
+                            "invalid tcp_user_timeout '{}': expected non-negative integer milliseconds",
+                            value
+                        ))
+                    })?;
+                    if ms > 0 {
+                        pg_extras.tcp_user_timeout = Some(Duration::from_millis(ms));
+                    } else {
+                        pg_extras.tcp_user_timeout = None;
+                    }
+                }
+                "keepalives" => {
+                    let keepalives = value.parse::<u64>().map_err(|_| {
+                        Error::UrlParse(format!(
+                            "invalid keepalives '{}': expected 0 or non-zero integer",
+                            value
+                        ))
+                    })?;
+                    config.keepalives = Some(keepalives != 0);
+                }
+                "keepalives_idle" => {
+                    let secs = value.parse::<u64>().map_err(|_| {
+                        Error::UrlParse(format!(
+                            "invalid keepalives_idle '{}': expected non-negative integer seconds",
+                            value
+                        ))
+                    })?;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        if secs > 0 {
+                            config.keepalives_idle = Some(Duration::from_secs(secs));
+                        } else {
+                            config.keepalives_idle = None;
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = secs;
+                    }
+                }
+                "keepalives_interval" => {
+                    let secs = value.parse::<u64>().map_err(|_| {
+                        Error::UrlParse(format!(
+                            "invalid keepalives_interval '{}': expected non-negative integer seconds",
+                            value
+                        ))
+                    })?;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        if secs > 0 {
+                            pg_extras.keepalives_interval = Some(Duration::from_secs(secs));
+                        } else {
+                            pg_extras.keepalives_interval = None;
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = secs;
+                    }
+                }
+                "keepalives_count" | "keepalives_retries" => {
+                    let retries = value.parse::<u32>().map_err(|_| {
+                        Error::UrlParse(format!(
+                            "invalid {} '{}': expected non-negative integer",
+                            key, value
+                        ))
+                    })?;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        if retries > 0 {
+                            pg_extras.keepalives_retries = Some(retries);
+                        } else {
+                            pg_extras.keepalives_retries = None;
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = retries;
+                    }
+                }
+                "target_session_attrs" => match value.as_str() {
+                    "any" => {
+                        config.target_session_attrs =
+                            Some(deadpool_postgres::TargetSessionAttrs::Any);
+                        pg_extras.target_session_attrs =
+                            Some(tokio_postgres::config::TargetSessionAttrs::Any);
+                    }
+                    "read-write" => {
+                        config.target_session_attrs =
+                            Some(deadpool_postgres::TargetSessionAttrs::ReadWrite);
+                        pg_extras.target_session_attrs =
+                            Some(tokio_postgres::config::TargetSessionAttrs::ReadWrite);
+                    }
+                    "read-only" => {
+                        config.target_session_attrs = None;
+                        pg_extras.target_session_attrs =
+                            Some(tokio_postgres::config::TargetSessionAttrs::ReadOnly);
+                    }
+                    "primary" | "standby" | "prefer-standby" => {
+                        return Err(Error::UrlParse(format!(
+                            "target_session_attrs='{}' is a valid libpq value but is not \
+                             supported by tokio-postgres (supported: any, read-write, read-only)",
+                            value
+                        )));
+                    }
+                    other => {
+                        return Err(Error::UrlParse(format!(
+                            "invalid target_session_attrs '{}': expected one of any, read-write, read-only",
+                            other
+                        )));
+                    }
+                },
+                "load_balance_hosts" => match value.as_str() {
+                    "disable" => {
+                        config.load_balance_hosts =
+                            Some(deadpool_postgres::LoadBalanceHosts::Disable);
+                    }
+                    "random" => {
+                        config.load_balance_hosts =
+                            Some(deadpool_postgres::LoadBalanceHosts::Random);
+                    }
+                    other => {
+                        return Err(Error::UrlParse(format!(
+                            "invalid load_balance_hosts '{}': expected one of disable, random",
+                            other
+                        )));
+                    }
+                },
+                "user" => {
+                    if value.is_empty() {
+                        config.user = None;
+                    } else {
+                        config.user = Some(value);
+                    }
+                }
+                "password" => {
+                    if value.is_empty() {
+                        config.password = None;
+                    } else {
+                        config.password = Some(value);
+                    }
+                }
+                "dbname" => {
+                    if value.is_empty() {
+                        config.dbname = None;
+                    } else {
+                        config.dbname = Some(value);
+                    }
+                }
+                "port" => {
+                    if value.contains(',') {
+                        return Err(Error::UrlParse(
+                            "comma-separated multi-host 'port' query parameter is not supported \
+                             by from_url; use `from_config` or `from_config_with_tls` instead"
+                                .to_string(),
+                        ));
+                    }
+                    if value.is_empty() {
+                        config.port = None;
+                    } else {
+                        let port = value.parse::<u16>().map_err(|_| {
+                            Error::UrlParse(format!(
+                                "invalid port '{}': expected integer between 1 and 65535",
+                                value
+                            ))
+                        })?;
+                        if port == 0 {
+                            return Err(Error::UrlParse(
+                                "invalid port '0': expected integer between 1 and 65535"
+                                    .to_string(),
+                            ));
+                        }
+                        config.port = Some(port);
+                    }
+                }
+                "hostaddr" => {
+                    if value.contains(',') {
+                        return Err(Error::UrlParse(
+                            "comma-separated multi-host 'hostaddr' query parameter is not \
+                             supported by from_url; use `from_config` or `from_config_with_tls` \
+                             instead"
+                                .to_string(),
+                        ));
+                    }
+                    if value.is_empty() {
+                        config.hostaddr = None;
+                    } else {
+                        let addr = value.parse::<std::net::IpAddr>().map_err(|_| {
+                            Error::UrlParse(format!(
+                                "invalid hostaddr '{}': expected numeric IPv4 or IPv6 address",
+                                value
+                            ))
+                        })?;
+                        config.hostaddr = Some(addr);
+                    }
+                }
+                "gssencmode" => match value.to_ascii_lowercase().as_str() {
+                    "disable" => {
+                        // tokio-postgres does not support GSSAPI encryption, so `disable` matches
+                        // actual behavior.
+                    }
+                    "prefer" | "require" => {
+                        return Err(Error::UrlParse(format!(
+                            "gssencmode='{}' is not supported by from_url \
+                             (tokio-postgres does not support GSSAPI encryption; \
+                             use gssencmode=disable or omit it)",
+                            value
+                        )));
+                    }
+                    other => {
+                        return Err(Error::UrlParse(format!(
+                            "invalid gssencmode '{}': expected disable \
+                             (prefer and require are not supported)",
+                            other
+                        )));
+                    }
+                },
+                "sslsni" => match value.as_str() {
+                    "1" => {
+                        // rustls always sends SNI for DNS hostnames, matching sslsni=1.
+                    }
+                    "0" => {
+                        return Err(Error::UrlParse(
+                            "sslsni=0 is not supported by from_url \
+                             (rustls always enables TLS SNI; omit sslsni or use sslsni=1)"
+                                .to_string(),
+                        ));
+                    }
+                    other => {
+                        return Err(Error::UrlParse(format!(
+                            "invalid sslsni '{}': expected 1 (sslsni=0 is not supported)",
+                            other
+                        )));
+                    }
+                },
+                "sslcert" | "sslkey" | "sslpassword" | "sslcrl" | "sslcrldir" => {
                     return Err(Error::UrlParse(format!(
-                        "invalid query parameter '{other}': PostgreSQL URI parameter names are \
-                         case-sensitive (use lowercase '{lower}')"
+                        "libpq parameter '{}' is not supported by from_url or from_url_with_tls; \
+                         remove it from the URL and configure TLS via `from_config_with_tls` instead",
+                        key
                     )));
                 }
-                return Err(Error::UrlParse(format!(
-                    "unsupported query parameter '{other}' in PostgreSQL connection URL \
-                     (supported: sslmode, sslrootcert, sslnegotiation, channel_binding, \
-                     application_name, connect_timeout; use `from_config` or \
-                     `from_config_with_tls` for other options)"
-                )));
+                "host" => {
+                    return Err(Error::UrlParse(
+                        "libpq parameter 'host' (Unix sockets / multi-host) is not supported by \
+                         from_url or from_url_with_tls; use `from_config` or `from_config_with_tls` \
+                         instead"
+                            .to_string(),
+                    ));
+                }
+                other if is_unsupported_libpq_key(other) => {
+                    return Err(Error::UrlParse(format!(
+                        "libpq parameter '{other}' is valid in libpq but not supported by \
+                         from_url; use `from_config` or `from_config_with_tls` if applicable"
+                    )));
+                }
+                other => {
+                    let lower = other.to_ascii_lowercase();
+                    if is_known_libpq_key(&lower) {
+                        return Err(Error::UrlParse(format!(
+                            "invalid query parameter '{other}': PostgreSQL URI parameter names are \
+                             case-sensitive (use lowercase '{lower}')"
+                        )));
+                    }
+                    return Err(Error::UrlParse(format!(
+                        "unrecognized query parameter '{other}' in PostgreSQL connection URL"
+                    )));
+                }
             }
         }
     }
@@ -580,6 +923,7 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
 
     Ok(ParsedUrlConfig {
         config,
+        pg_extras,
         ssl_mode: parsed_ssl_mode,
         ssl_root_cert,
     })
@@ -609,9 +953,11 @@ fn validate_ssl_mode_and_root_cert(
 }
 
 /// Build a `tokio_postgres::Config` from `deadpool_postgres::Config`, explicitly forwarding
-/// fields that `deadpool-postgres` 0.14.x exposes on `Config` but omits in `get_pg_config()`.
-fn build_pg_config(
+/// fields that `deadpool-postgres` 0.14.x exposes on `Config` but omits in `get_pg_config()`,
+/// plus any URL-parsed `tokio-postgres`-only options (`PgConfigExtras`).
+fn build_pg_config_with_extras(
     config: &Config,
+    extras: &PgConfigExtras,
 ) -> Result<tokio_postgres::Config, deadpool_postgres::CreatePoolError> {
     let mut pg_config = config
         .get_pg_config()
@@ -619,11 +965,24 @@ fn build_pg_config(
     if let Some(channel_binding) = config.channel_binding {
         pg_config.channel_binding(channel_binding.into());
     }
-    if let Some(target_session_attrs) = config.target_session_attrs {
+    if let Some(target_session_attrs) = extras.target_session_attrs {
+        pg_config.target_session_attrs(target_session_attrs);
+    } else if let Some(target_session_attrs) = config.target_session_attrs {
         pg_config.target_session_attrs(target_session_attrs.into());
     }
     if let Some(load_balance_hosts) = config.load_balance_hosts {
         pg_config.load_balance_hosts(load_balance_hosts.into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(keepalives_interval) = extras.keepalives_interval {
+        pg_config.keepalives_interval(keepalives_interval);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(keepalives_retries) = extras.keepalives_retries {
+        pg_config.keepalives_retries(keepalives_retries);
+    }
+    if let Some(tcp_user_timeout) = extras.tcp_user_timeout {
+        pg_config.tcp_user_timeout(tcp_user_timeout);
     }
     Ok(pg_config)
 }
@@ -936,19 +1295,29 @@ impl PooledConnection {
     ///   [`Error::UrlParse`], matching `libpq`)
     /// - `channel_binding`: `disable`, `prefer`, or `require` (mapped to
     ///   `deadpool_postgres::Config::channel_binding`)
-    /// - `application_name`: PostgreSQL session application name
+    /// - `application_name` / `fallback_application_name`: PostgreSQL session application name
+    /// - `options`: command-line options forwarded to PostgreSQL startup (`Config::options`)
     /// - `connect_timeout`: connection timeout in seconds (`0` disables timeout, matching `libpq`)
+    /// - `tcp_user_timeout`: TCP user timeout in milliseconds (`0` leaves default)
+    /// - `keepalives` (`0`/`1`), `keepalives_idle` (seconds), `keepalives_interval` (seconds),
+    ///   `keepalives_count` / `keepalives_retries` (probe count)
+    /// - `target_session_attrs`: `any`, `read-write`, or `read-only`
+    /// - `load_balance_hosts`: `disable` or `random`
+    /// - `hostaddr`: numeric IPv4/IPv6 server address
+    /// - `user`, `password`, `dbname`, `port`: query overrides (take precedence over URI authority/path, matching `libpq`)
+    /// - `gssencmode=disable` and `sslsni=1` (accepted as matching `tokio-postgres` / `rustls` behavior; other values return [`Error::UrlParse`])
     ///
-    /// Percent-encoded `username`, `password`, and `dbname` components in the URL are decoded
-    /// per RFC 3986 (`+` is preserved literally; malformed escapes, NUL bytes, or non-UTF-8
-    /// sequences return [`Error::UrlParse`]).
+    /// IPv6 literal hosts (`[::1]`) have their brackets stripped before passing to `tokio-postgres`.
+    /// Percent-encoded `username`, `password`, `dbname`, and query parameter names/values are
+    /// decoded per RFC 3986 (`+` is preserved literally; encode literal `%` as `%25`; malformed
+    /// escapes, NUL bytes, or non-UTF-8 sequences return [`Error::UrlParse`] without leaking values).
     ///
     /// Matching `libpq`, query parameter names are strictly lowercase and fail closed:
-    /// non-lowercase variants (such as `SSLMODE` or `sslMode`), unsupported `libpq`
-    /// security/routing parameters (`sslcert`, `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`,
-    /// `host`), and unrecognized query parameters all return [`Error::UrlParse`] instead of
-    /// being silently ignored (configure advanced options via [`Self::from_config`] or
-    /// [`Self::from_config_with_tls`]).
+    /// non-lowercase variants (such as `SSLMODE` or `sslMode`), valid-in-`libpq` but unsupported
+    /// parameters (such as `sslcert`, `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`, `host`,
+    /// `passfile`, `service`), and unrecognized query parameters all return distinct
+    /// [`Error::UrlParse`] errors instead of being silently ignored (configure advanced options
+    /// via [`Self::from_config`] or [`Self::from_config_with_tls`]).
     ///
     /// # TLS behavior (compared with `libpq`)
     ///
@@ -982,6 +1351,7 @@ impl PooledConnection {
         let parsed = parse_url_to_config(url)?;
         Self::create_pool_for_ssl_mode(
             parsed.config,
+            &parsed.pg_extras,
             parsed.ssl_mode,
             parsed.ssl_root_cert.as_ref(),
         )
@@ -989,14 +1359,18 @@ impl PooledConnection {
 
     /// Create a connection pool from a PostgreSQL connection URL and a custom TLS connector.
     ///
-    /// Parses host, port, percent-decoded credentials (`user`, `password`) and database name,
-    /// `sslmode`, `sslrootcert`, `sslnegotiation`, `channel_binding`, `application_name`, and
-    /// `connect_timeout` from `url` and configures the pool with the provided `tls` connector.
-    /// Certificate verification is controlled entirely by `tls` (so `sslrootcert` is accepted
-    /// during URL parsing without enforcing `from_url`'s `sslrootcert` + `sslmode` pairing rules;
-    /// non-lowercase or unknown query parameter keys, unsupported parameters such as `sslcert`,
-    /// `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`, `host`, and invalid `sslnegotiation` /
-    /// `channel_binding` values still return [`Error::UrlParse`]).
+    /// Parses host (including IPv6 literals such as `[::1]`), port, percent-decoded credentials
+    /// (`user`, `password`) and database name, and supported `libpq` query parameters (`sslmode`,
+    /// `sslrootcert`, `sslnegotiation`, `channel_binding`, `application_name`,
+    /// `fallback_application_name`, `options`, `connect_timeout`, `tcp_user_timeout`,
+    /// `keepalives`, `keepalives_idle`, `keepalives_interval`, `keepalives_count` /
+    /// `keepalives_retries`, `target_session_attrs`, `load_balance_hosts`, `hostaddr`, `user`,
+    /// `password`, `dbname`, `port`, `gssencmode=disable`, `sslsni=1`) from `url` and configures
+    /// the pool with the provided `tls` connector. Certificate verification is controlled entirely
+    /// by `tls` (so `sslrootcert` is accepted during URL parsing without enforcing `from_url`'s
+    /// `sslrootcert` + `sslmode` pairing rules; non-lowercase or unknown query parameter keys,
+    /// unsupported `libpq` parameters such as `sslcert`/`sslkey`/`host`/`service`, and invalid
+    /// parameter values still return [`Error::UrlParse`]).
     ///
     /// When building a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider`
     /// so applications with multiple crypto providers in their dependency graph do not panic.
@@ -1024,7 +1398,7 @@ impl PooledConnection {
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
         let parsed = parse_url_to_config(url)?;
-        Self::from_config_with_tls(parsed.config, tls)
+        Self::from_config_with_tls_and_extras(parsed.config, &parsed.pg_extras, tls)
     }
 
     /// Create a connection pool from a `deadpool_postgres::Config`.
@@ -1076,7 +1450,7 @@ impl PooledConnection {
                 )));
             }
         };
-        Self::create_pool_for_ssl_mode(config, ssl_mode, None)
+        Self::create_pool_for_ssl_mode(config, &PgConfigExtras::default(), ssl_mode, None)
     }
 
     /// Create a connection pool from a `deadpool_postgres::Config` and a custom TLS connector.
@@ -1091,7 +1465,21 @@ impl PooledConnection {
         T::TlsConnect: Sync + Send,
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
-        let pg_config = build_pg_config(&config)?;
+        Self::from_config_with_tls_and_extras(config, &PgConfigExtras::default(), tls)
+    }
+
+    fn from_config_with_tls_and_extras<T>(
+        config: Config,
+        pg_extras: &PgConfigExtras,
+        tls: T,
+    ) -> Result<Self, Error>
+    where
+        T: MakeTlsConnect<Socket> + Clone + Sync + Send + 'static,
+        T::Stream: Sync + Send,
+        T::TlsConnect: Sync + Send,
+        <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
+    {
+        let pg_config = build_pg_config_with_extras(&config, pg_extras)?;
         let manager =
             deadpool_postgres::Manager::from_config(pg_config, tls, config.get_manager_config());
         let pool = Pool::builder(manager)
@@ -1219,28 +1607,31 @@ impl PooledConnection {
     #[cfg(feature = "tls-rustls")]
     fn create_pool_for_ssl_mode(
         config: Config,
+        pg_extras: &PgConfigExtras,
         ssl_mode: Option<SslMode>,
         ssl_root_cert: Option<&SslRootCert>,
     ) -> Result<Self, Error> {
         let (effective_mode, pem_path) = validate_ssl_mode_and_root_cert(ssl_mode, ssl_root_cert)?;
         match (effective_mode, pem_path) {
-            (None, None) | (Some(SslMode::Disable), _) => Self::from_config_with_tls(config, NoTls),
+            (None, None) | (Some(SslMode::Disable), _) => {
+                Self::from_config_with_tls_and_extras(config, pg_extras, NoTls)
+            }
             (None, Some(_)) => Err(Error::Tls(
                 "sslrootcert requires an explicit sslmode (require, verify-ca, or verify-full)"
                     .to_string(),
             )),
             (Some(SslMode::Prefer), _) | (Some(SslMode::Require), None) => {
                 let tls = build_rustls_no_verify_connector()?;
-                Self::from_config_with_tls(config, tls)
+                Self::from_config_with_tls_and_extras(config, pg_extras, tls)
             }
             (Some(SslMode::Require | SslMode::VerifyCa), Some(path)) => {
                 let tls = build_rustls_verify_ca_connector(path.as_path())?;
-                Self::from_config_with_tls(config, tls)
+                Self::from_config_with_tls_and_extras(config, pg_extras, tls)
             }
             (Some(SslMode::VerifyCa), None) => unreachable!("validated above"),
             (Some(SslMode::VerifyFull), path) => {
                 let tls = build_rustls_verify_full_connector(path.map(PathBuf::as_path))?;
-                Self::from_config_with_tls(config, tls)
+                Self::from_config_with_tls_and_extras(config, pg_extras, tls)
             }
         }
     }
@@ -1248,13 +1639,14 @@ impl PooledConnection {
     #[cfg(not(feature = "tls-rustls"))]
     fn create_pool_for_ssl_mode(
         config: Config,
+        pg_extras: &PgConfigExtras,
         ssl_mode: Option<SslMode>,
         ssl_root_cert: Option<&SslRootCert>,
     ) -> Result<Self, Error> {
         let (effective_mode, pem_path) = validate_ssl_mode_and_root_cert(ssl_mode, ssl_root_cert)?;
         match (effective_mode, pem_path) {
             (None, None) | (Some(SslMode::Disable | SslMode::Prefer), _) => {
-                Self::from_config_with_tls(config, NoTls)
+                Self::from_config_with_tls_and_extras(config, pg_extras, NoTls)
             }
             (None, Some(_)) => Err(Error::Tls(
                 "sslrootcert requires TLS support; enable the `tls-rustls` feature \
@@ -2073,21 +2465,195 @@ mod tests {
             );
         }
 
-        // Completely unknown / misspelled query parameters also fail closed (matching libpq)
-        for unknown in [
-            "ssl_mode=verify-full",
-            "ssl=true",
-            "unknown=ignored",
-            "target_session_attrs=read-write",
-        ] {
+        // Completely unknown / misspelled query parameters fail closed with a distinct error
+        for unknown in ["ssl_mode=verify-full", "ssl=true", "unknown=ignored"] {
             let url = format!("postgres://alice:secret@localhost:5432/app_db?{unknown}");
             let err = parse_url_to_config(&url)
                 .expect_err("unknown query parameter must fail closed with UrlParse");
+            let msg = err.to_string();
             assert!(
-                matches!(err, Error::UrlParse(_)),
-                "expected UrlParse for {unknown}, got {err:?}"
+                matches!(err, Error::UrlParse(_)) && msg.contains("unrecognized query parameter"),
+                "expected unrecognized UrlParse for {unknown}, got: {msg}"
             );
         }
+
+        // Valid libpq parameters not supported by from_url return a distinct libpq-unsupported error
+        for unsupported in [
+            "passfile=/tmp/.pgpass",
+            "service=prod",
+            "sslcompression=0",
+            "require_auth=scram-sha-256",
+            "client_encoding=UTF8",
+        ] {
+            let url = format!("postgres://alice:secret@localhost:5432/app_db?{unsupported}");
+            let err = parse_url_to_config(&url)
+                .expect_err("unsupported libpq parameter must fail with distinct UrlParse");
+            let msg = err.to_string();
+            assert!(
+                matches!(err, Error::UrlParse(_))
+                    && msg.contains("valid in libpq but not supported"),
+                "expected distinct libpq-unsupported UrlParse for {unsupported}, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_url_maps_common_libpq_query_params_and_preserves_plus() {
+        // Common libpq parameters map to deadpool/tokio-postgres Config and preserve `+` literally
+        let parsed = parse_url_to_config(
+            "postgres://url_user:url_pw@db.example.com:5432/url_db\
+             ?options=-c%20search_path%3Dapp+v2\
+             &application_name=my+app\
+             &sslrootcert=/etc/ssl/a+b.pem\
+             &sslmode=verify-ca\
+             &target_session_attrs=read-write\
+             &load_balance_hosts=random\
+             &keepalives=1\
+             &keepalives_idle=30\
+             &keepalives_interval=10\
+             &keepalives_count=5\
+             &tcp_user_timeout=4500\
+             &hostaddr=192.0.2.10\
+             &gssencmode=disable\
+             &sslsni=1",
+        )
+        .unwrap();
+
+        assert_eq!(
+            parsed.config.options.as_deref(),
+            Some("-c search_path=app+v2")
+        );
+        assert_eq!(parsed.config.application_name.as_deref(), Some("my+app"));
+        assert_eq!(
+            parsed.ssl_root_cert,
+            Some(SslRootCert::Path(PathBuf::from("/etc/ssl/a+b.pem")))
+        );
+        assert_eq!(
+            parsed.config.target_session_attrs,
+            Some(deadpool_postgres::TargetSessionAttrs::ReadWrite)
+        );
+        assert_eq!(
+            parsed.config.load_balance_hosts,
+            Some(deadpool_postgres::LoadBalanceHosts::Random)
+        );
+        assert_eq!(parsed.config.keepalives, Some(true));
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(parsed.config.keepalives_idle, Some(Duration::from_secs(30)));
+        assert_eq!(
+            parsed.config.hostaddr,
+            Some("192.0.2.10".parse::<std::net::IpAddr>().unwrap())
+        );
+
+        let pg_cfg = build_pg_config_with_extras(&parsed.config, &parsed.pg_extras).unwrap();
+        assert_eq!(pg_cfg.get_options(), Some("-c search_path=app+v2"));
+        assert_eq!(pg_cfg.get_application_name(), Some("my+app"));
+        assert_eq!(
+            pg_cfg.get_target_session_attrs(),
+            tokio_postgres::config::TargetSessionAttrs::ReadWrite
+        );
+        assert_eq!(
+            pg_cfg.get_load_balance_hosts(),
+            tokio_postgres::config::LoadBalanceHosts::Random
+        );
+        assert!(pg_cfg.get_keepalives());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert_eq!(pg_cfg.get_keepalives_idle(), Duration::from_secs(30));
+            assert_eq!(
+                pg_cfg.get_keepalives_interval(),
+                Some(Duration::from_secs(10))
+            );
+            assert_eq!(pg_cfg.get_keepalives_retries(), Some(5));
+        }
+        assert_eq!(
+            pg_cfg.get_tcp_user_timeout(),
+            Some(Duration::from_millis(4500))
+        );
+
+        // target_session_attrs=read-only forwards directly to tokio_postgres::Config
+        let ro = parse_url_to_config(
+            "postgres://u:p@localhost:5432/db?target_session_attrs=read-only&keepalives=0&keepalives_retries=3",
+        )
+        .unwrap();
+        let ro_pg = build_pg_config_with_extras(&ro.config, &ro.pg_extras).unwrap();
+        assert_eq!(
+            ro_pg.get_target_session_attrs(),
+            tokio_postgres::config::TargetSessionAttrs::ReadOnly
+        );
+        assert!(!ro_pg.get_keepalives());
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(ro_pg.get_keepalives_retries(), Some(3));
+
+        // Query parameters user, password, dbname, port override authority/path (matching libpq),
+        // and fallback_application_name applies only when application_name is absent
+        let overridden = parse_url_to_config(
+            "postgresql://old_u:old_p@localhost:5432/old_db\
+             ?user=new%40u&password=p%40ss+1&dbname=new%20db&port=5433\
+             &fallback_application_name=fb+app",
+        )
+        .unwrap();
+        assert_eq!(overridden.config.user.as_deref(), Some("new@u"));
+        assert_eq!(overridden.config.password.as_deref(), Some("p@ss+1"));
+        assert_eq!(overridden.config.dbname.as_deref(), Some("new db"));
+        assert_eq!(overridden.config.port, Some(5433));
+        assert_eq!(
+            overridden.config.application_name.as_deref(),
+            Some("fb+app")
+        );
+
+        // Explicit application_name takes precedence over fallback_application_name regardless of order
+        let app_wins = parse_url_to_config(
+            "postgres://u:p@localhost:5432/db?application_name=real&fallback_application_name=fb",
+        )
+        .unwrap();
+        assert_eq!(app_wins.config.application_name.as_deref(), Some("real"));
+
+        // Invalid/unsupported values for gssencmode, sslsni, target_session_attrs, port, load_balance_hosts
+        for bad in [
+            "gssencmode=require",
+            "gssencmode=prefer",
+            "sslsni=0",
+            "sslsni=2",
+            "target_session_attrs=primary",
+            "target_session_attrs=bogus",
+            "load_balance_hosts=bogus",
+            "port=0",
+            "port=abc",
+            "port=5432,5433",
+            "keepalives=yes",
+            "hostaddr=not_an_ip",
+            "password=secret%ZZ",
+        ] {
+            let url = format!("postgres://u:p@localhost:5432/db?{bad}");
+            let err = parse_url_to_config(&url)
+                .expect_err("invalid or unsupported parameter value must return UrlParse");
+            assert!(
+                matches!(err, Error::UrlParse(_)),
+                "expected UrlParse for {bad}, got: {err:?}"
+            );
+            assert!(
+                !err.to_string().contains("secret"),
+                "UrlParse must not leak password value: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_url_ipv6_literal_host_strips_brackets() {
+        let parsed = parse_url_to_config("postgres://alice:secret@[::1]:5432/app_db").unwrap();
+        assert_eq!(parsed.config.host.as_deref(), Some("::1"));
+        assert_eq!(parsed.config.port, Some(5432));
+
+        let pg_cfg = build_pg_config_with_extras(&parsed.config, &parsed.pg_extras).unwrap();
+        assert_eq!(
+            pg_cfg.get_hosts(),
+            &[tokio_postgres::config::Host::Tcp("::1".to_string())]
+        );
+
+        let full_v6 =
+            parse_url_to_config("postgresql://alice:secret@[2001:db8::1]:5433/app_db").unwrap();
+        assert_eq!(full_v6.config.host.as_deref(), Some("2001:db8::1"));
+        assert_eq!(full_v6.config.port, Some(5433));
     }
 
     #[test]
@@ -2189,7 +2755,7 @@ mod tests {
             );
             let parsed = parse_url_to_config(&url).unwrap();
             assert_eq!(parsed.config.channel_binding, Some(expected));
-            let pg_cfg = build_pg_config(&parsed.config).unwrap();
+            let pg_cfg = build_pg_config_with_extras(&parsed.config, &parsed.pg_extras).unwrap();
             assert_eq!(pg_cfg.get_channel_binding(), expected_pg);
         }
         assert!(matches!(

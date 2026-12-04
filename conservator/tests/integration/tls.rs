@@ -131,14 +131,19 @@ async fn test_from_url_percent_decoded_credentials_and_dbname() {
         }
     }
 
-    // Confirm PostgreSQL rejects an incorrect/un-decoded password for this role
+    // Confirm PostgreSQL rejects an incorrect/un-decoded password for this role with SQLSTATE 28P01
     let wrong_pw_pool = PooledConnection::from_url(&format!(
         "postgres://user%40percent:wrong_password@127.0.0.1:{port}/my%20db-1?sslmode=disable"
     ))
     .unwrap();
-    assert!(
-        wrong_pw_pool.get().await.is_err(),
-        "PostgreSQL must enforce password authentication for the test role"
+    let wrong_pw_err = wrong_pw_pool
+        .get()
+        .await
+        .expect_err("PostgreSQL must enforce password authentication for the test role");
+    assert_eq!(
+        wrong_pw_err.sql_state(),
+        Some(&conservator::SqlState::INVALID_PASSWORD),
+        "expected PostgreSQL SQLSTATE 28P01 (invalid_password), got: {wrong_pw_err}"
     );
 
     // Connect with percent-encoded username, password (`@`, `%`, `:`, `/`, `+`), and dbname (`%20`)
