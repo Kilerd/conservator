@@ -118,7 +118,8 @@ let deleted = User::delete()
 ## Key Concepts
 
 ### 1. Three Core Traits
-- **Domain**: Full entity with CRUD operations (#[derive(Domain)])
+- **Domain**: Full entity with CRUD operations (#[derive(Domain)]); optional `OwnedDomain` /
+  `SoftDeleteDomain` via `#[domain(owner)]` / `#[domain(soft_delete)]` field attributes
 - **Selectable**: Projection for custom return types (#[derive(Selectable)])
 - **Creatable**: DTO for inserts (#[derive(Creatable)])
 
@@ -129,6 +130,30 @@ User::COLUMNS.id     // Field<i32>
 User::COLUMNS.name   // Field<String>
 User::COLUMNS.email  // Field<String>
 ```
+
+`COLUMNS` is an inherent constant, so generic code (`fn f<D: Domain>`) cannot use it. For owner
+scoping and soft deletes, mark the columns and use the generated trait impls instead:
+```rust
+#[derive(Debug, Domain)]
+#[domain(table = "orders")]
+pub struct Order {
+    #[domain(primary_key)]
+    pub id: i64,
+    #[domain(owner)]                         // -> impl OwnedDomain (Owner = Uuid)
+    pub tenant_id: Uuid,
+    #[domain(soft_delete)]                   // -> impl SoftDeleteDomain (DeletedAt = DateTime<Utc>)
+    pub deleted_at: Option<DateTime<Utc>>,   // must be Option<T>; NULL = live row
+}
+
+fn scoped<D: OwnedDomain + SoftDeleteDomain>(owner: D::Owner) -> SelectBuilder<D> {
+    D::select()
+        .filter(D::OWNER_COLUMN.eq(owner))             // Field<D::Owner>
+        .filter(D::SOFT_DELETE_COLUMN.is_null())       // Field<Option<D::DeletedAt>>
+}
+```
+At most one `owner` and one `soft_delete` field per entity (not the same field; `owner` may be the
+primary key, `soft_delete` may not). Entities without the attribute don't implement the trait, so
+misuse is a compile error. `find_by_pk` / `fetch_all` / `delete_by_pk` / `save` don't add these filters.
 
 ### 3. Query Builder Pattern
 ```rust

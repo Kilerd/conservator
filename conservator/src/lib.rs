@@ -38,11 +38,24 @@ pub use migrate::{
     AppliedInfo, AppliedMigration, MigrateError, MigrateReport, Migration, Migrator,
 };
 
-/// Items used by macro expansions (`embed_migrations!`). Not part of the public API: they are
-/// exempt from semver and may change or disappear in any release.
+/// Items used by macro expansions (`embed_migrations!`, `#[derive(Domain)]`). Not part of the
+/// public API: they are exempt from semver and may change or disappear in any release.
 #[doc(hidden)]
 pub mod __private {
     pub use crate::migrate::{EmbeddedMigration, migrator_from_embedded};
+
+    /// Extracts `T` from the `Option<T>` type of a `#[domain(soft_delete)]` field.
+    #[diagnostic::on_unimplemented(
+        message = "`#[domain(soft_delete)]` needs an `Option<T>` field, but this field is `{Self}`",
+        label = "soft-delete columns must be nullable: `NULL` marks a live row"
+    )]
+    pub trait NullableColumn {
+        type Inner;
+    }
+
+    impl<T> NullableColumn for Option<T> {
+        type Inner = T;
+    }
 }
 
 pub type SingleNumberRow = (i32,);
@@ -127,6 +140,77 @@ pub trait Domain: Selectable {
     async fn save<E: Executor>(&self, executor: &E) -> Result<(), Error>;
 }
 
+/// A [`Domain`] whose rows belong to an owner, such as a tenant, an account, or a user.
+///
+/// `#[derive(Domain)]` implements this trait when one field is marked `#[domain(owner)]`.
+/// The inherent `Entity::COLUMNS` constant is not reachable through a `D: Domain` bound, so this
+/// trait is how generic code (for example a repository that adds the owner predicate to every
+/// query) gets the owner column with its Rust type. Combine it with [`SoftDeleteDomain`] to also
+/// hide soft-deleted rows.
+///
+/// # Example
+///
+/// ```
+/// use chrono::{DateTime, Utc};
+/// use conservator::{Domain, OwnedDomain, SelectBuilder, SoftDeleteDomain};
+/// use uuid::Uuid;
+///
+/// #[derive(Debug, Domain)]
+/// #[domain(table = "orders")]
+/// pub struct Order {
+///     #[domain(primary_key)]
+///     pub id: i64,
+///     #[domain(owner)]
+///     pub tenant_id: Uuid,
+///     #[domain(soft_delete)]
+///     pub deleted_at: Option<DateTime<Utc>>,
+///     pub total_cents: i64,
+/// }
+///
+/// /// Live rows of any owned, soft-deletable entity that belong to `owner`.
+/// fn scoped<D>(owner: D::Owner) -> SelectBuilder<D>
+/// where
+///     D: Domain + OwnedDomain + SoftDeleteDomain,
+/// {
+///     D::select()
+///         .filter(D::OWNER_COLUMN.eq(owner))
+///         .filter(D::SOFT_DELETE_COLUMN.is_null())
+/// }
+///
+/// let query = scoped::<Order>(Uuid::nil())
+///     .filter(Order::COLUMNS.total_cents.gt(1_000))
+///     .build();
+/// assert_eq!(
+///     query.sql,
+///     "SELECT \"id\", \"tenant_id\", \"deleted_at\", \"total_cents\" FROM orders \
+///      WHERE ((\"tenant_id\" = $1 AND \"deleted_at\" IS NULL) AND \"total_cents\" > $2)"
+/// );
+/// assert_eq!(query.values.len(), 2);
+/// ```
+pub trait OwnedDomain: Domain {
+    /// Rust type of the owner column (the type of the `#[domain(owner)]` field).
+    type Owner: SqlType + 'static;
+
+    /// The owner column, equal to the matching field of the inherent `Entity::COLUMNS`.
+    const OWNER_COLUMN: Field<Self::Owner>;
+}
+
+/// A [`Domain`] whose rows are soft-deleted: a nullable column is set instead of deleting the
+/// row, and `NULL` marks a live row.
+///
+/// `#[derive(Domain)]` implements this trait when one field is marked `#[domain(soft_delete)]`.
+/// That field must be an `Option<T>` (typically `Option<DateTime<Utc>>` for a `deleted_at`
+/// column), so generic code can always filter live rows with `D::SOFT_DELETE_COLUMN.is_null()`
+/// and soft-delete them with `D::update().set(D::SOFT_DELETE_COLUMN, Some(at))`. See
+/// [`OwnedDomain`] for an example.
+pub trait SoftDeleteDomain: Domain {
+    /// Rust type of the soft-delete marker: the `T` of the `Option<T>` field.
+    type DeletedAt: SqlType + 'static;
+
+    /// The soft-delete column, equal to the matching field of the inherent `Entity::COLUMNS`.
+    const SOFT_DELETE_COLUMN: Field<Option<Self::DeletedAt>>;
+}
+
 pub trait Creatable: Send + Sized {
     fn get_columns(&self) -> &str;
     fn get_insert_sql(&self) -> &str;
@@ -156,5 +240,126 @@ mod test {
     fn compile_pass() {
         let t = trybuild::TestCases::new();
         t.pass("tests/pass/*.rs");
+    }
+}
+
+#[cfg(test)]
+mod scoped_columns_test {
+    use crate::{Domain, Expression, Field, FieldInfo, OwnedDomain, SoftDeleteDomain, SqlResult};
+    use chrono::{DateTime, Utc};
+    use uuid::Uuid;
+
+    #[derive(Debug, Domain)]
+    #[domain(table = "orders")]
+    #[allow(dead_code)]
+    struct Order {
+        #[domain(primary_key)]
+        id: i64,
+        #[domain(owner)]
+        tenant_id: Uuid,
+        #[domain(soft_delete)]
+        deleted_at: Option<DateTime<Utc>>,
+        total_cents: i64,
+    }
+
+    /// Owner column on the primary key, combined in one attribute list.
+    #[derive(Debug, Domain)]
+    #[domain(table = "tenants")]
+    #[allow(dead_code)]
+    struct Tenant {
+        #[domain(primary_key, owner)]
+        id: Uuid,
+        name: String,
+    }
+
+    /// Soft-delete marker only, with a non-timestamp payload.
+    #[derive(Debug, Domain)]
+    #[domain(table = "notes")]
+    #[allow(dead_code)]
+    struct Note {
+        #[domain(primary_key)]
+        id: i32,
+        #[domain(soft_delete)]
+        archived_by: Option<i64>,
+    }
+
+    fn live_rows_of<D: OwnedDomain + SoftDeleteDomain>(owner: D::Owner) -> Expression {
+        D::OWNER_COLUMN.eq(owner) & D::SOFT_DELETE_COLUMN.is_null()
+    }
+
+    fn soft_delete_where<D: OwnedDomain + SoftDeleteDomain>(
+        owner: D::Owner,
+        at: D::DeletedAt,
+        row: Expression,
+    ) -> SqlResult {
+        D::update()
+            .set(D::SOFT_DELETE_COLUMN, Some(at))
+            .filter(live_rows_of::<D>(owner) & row)
+            .build()
+    }
+
+    #[test]
+    fn marker_columns_match_inherent_columns() {
+        let owner: Field<Uuid> = <Order as OwnedDomain>::OWNER_COLUMN;
+        assert_eq!(owner.info(), Order::COLUMNS.tenant_id.info());
+        assert_eq!(owner.info(), FieldInfo::new("tenant_id", "orders", false));
+
+        let deleted: Field<Option<DateTime<Utc>>> = <Order as SoftDeleteDomain>::SOFT_DELETE_COLUMN;
+        assert_eq!(deleted.info(), Order::COLUMNS.deleted_at.info());
+        assert_eq!(
+            deleted.info(),
+            FieldInfo::new("deleted_at", "orders", false)
+        );
+
+        let tenant_owner: Field<Uuid> = <Tenant as OwnedDomain>::OWNER_COLUMN;
+        assert_eq!(tenant_owner.info(), FieldInfo::new("id", "tenants", true));
+        assert_eq!(Tenant::PK_FIELD_NAME, "id");
+
+        let archived: Field<Option<i64>> = <Note as SoftDeleteDomain>::SOFT_DELETE_COLUMN;
+        assert_eq!(
+            archived.info(),
+            FieldInfo::new("archived_by", "notes", false)
+        );
+    }
+
+    #[test]
+    fn marker_attributes_leave_other_generated_items_unchanged() {
+        assert_eq!(
+            <Order as crate::Selectable>::COLUMN_NAMES,
+            &["id", "tenant_id", "deleted_at", "total_cents"]
+        );
+        assert_eq!(Order::PK_FIELD_NAME, "id");
+        assert_eq!(Order::TABLE_NAME, "orders");
+        assert!(!Order::COLUMNS.tenant_id.is_primary_key);
+    }
+
+    #[test]
+    fn generic_scope_applies_to_select_update_and_delete() {
+        let select = Order::select()
+            .filter(live_rows_of::<Order>(Uuid::nil()))
+            .build();
+        assert_eq!(
+            select.sql,
+            "SELECT \"id\", \"tenant_id\", \"deleted_at\", \"total_cents\" FROM orders \
+             WHERE (\"tenant_id\" = $1 AND \"deleted_at\" IS NULL)"
+        );
+        assert_eq!(select.values.len(), 1);
+
+        let update = soft_delete_where::<Order>(Uuid::nil(), Utc::now(), Order::COLUMNS.id.eq(7));
+        assert_eq!(
+            update.sql,
+            "UPDATE orders SET \"deleted_at\" = $1 \
+             WHERE ((\"tenant_id\" = $2 AND \"deleted_at\" IS NULL) AND \"id\" = $3)"
+        );
+        assert_eq!(update.values.len(), 3);
+
+        let delete = Order::delete()
+            .filter(live_rows_of::<Order>(Uuid::nil()))
+            .build();
+        assert_eq!(
+            delete.sql,
+            "DELETE FROM orders WHERE (\"tenant_id\" = $1 AND \"deleted_at\" IS NULL)"
+        );
+        assert_eq!(delete.values.len(), 1);
     }
 }

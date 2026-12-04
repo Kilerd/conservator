@@ -1,0 +1,5 @@
+error: multiple #[domain(owner)] fields; mark exactly one owner column
+  --> tests/fail/domain_duplicate_owner.rs:12:9
+   |
+12 |     pub to_account: i64,
+   |         ^^^^^^^^^^

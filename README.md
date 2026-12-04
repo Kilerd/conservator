@@ -134,6 +134,53 @@ pub struct User {
 The `#[derive(Domain)]` macro automatically generates:
 - `Selectable` trait implementation (with `COLUMN_NAMES` and `from_row`)
 - `Domain` trait implementation with CRUD methods
+- An inherent `COLUMNS` constant with one typed `Field<T>` per column
+- `OwnedDomain` / `SoftDeleteDomain` implementations for fields marked `#[domain(owner)]` /
+  `#[domain(soft_delete)]` (see below)
+
+#### Owner and Soft-Delete Columns for Generic Code
+
+`User::COLUMNS` is an inherent constant, so generic code bounded by `D: Domain` cannot see it.
+Mark the column that scopes rows to an owner with `#[domain(owner)]` and a nullable soft-delete
+column with `#[domain(soft_delete)]`; the derive then implements `OwnedDomain`
+(`D::Owner`, `D::OWNER_COLUMN`) and `SoftDeleteDomain` (`D::DeletedAt`, `D::SOFT_DELETE_COLUMN`),
+and generic code can build scoped queries through the traits alone:
+
+```rust
+use chrono::{DateTime, Utc};
+use conservator::{Domain, OwnedDomain, SelectBuilder, SoftDeleteDomain};
+use uuid::Uuid;
+
+#[derive(Debug, Domain)]
+#[domain(table = "orders")]
+pub struct Order {
+    #[domain(primary_key)]
+    pub id: i64,
+    #[domain(owner)]
+    pub tenant_id: Uuid,
+    #[domain(soft_delete)]
+    pub deleted_at: Option<DateTime<Utc>>, // NULL = live row
+    pub total_cents: i64,
+}
+
+fn scoped<D>(owner: D::Owner) -> SelectBuilder<D>
+where
+    D: Domain + OwnedDomain + SoftDeleteDomain,
+{
+    D::select()
+        .filter(D::OWNER_COLUMN.eq(owner))
+        .filter(D::SOFT_DELETE_COLUMN.is_null())
+}
+
+// SELECT ... FROM orders WHERE ("tenant_id" = $1 AND "deleted_at" IS NULL)
+let live_orders = scoped::<Order>(tenant_id).all(&pool).await?;
+```
+
+Rules: at most one `owner` and one `soft_delete` field per entity, not on the same field; the owner
+column may be the primary key; the soft-delete field must be `Option<T>` (any other type is a
+compile error) and cannot be the primary key. Entities without these attributes do not implement
+the traits, so passing them to such generic code fails to compile. The existing
+`find_by_pk` / `fetch_all` / `delete_by_pk` / `save` methods do not add these filters.
 
 ### Auto-generated Methods
 
@@ -588,6 +635,8 @@ pub struct Item {
 |-------|-------------|--------------|
 | `Selectable` | Lightweight trait with `COLUMN_NAMES` and `from_row` | `#[derive(Selectable)]` |
 | `Domain` | Full CRUD operations, inherits `Selectable` | `#[derive(Domain)]` |
+| `OwnedDomain` | Typed owner column (`OWNER_COLUMN`) for generic code | `#[derive(Domain)]` + `#[domain(owner)]` |
+| `SoftDeleteDomain` | Typed nullable soft-delete column (`SOFT_DELETE_COLUMN`) for generic code | `#[derive(Domain)]` + `#[domain(soft_delete)]` |
 | `Creatable` | For INSERT data structures | `#[derive(Creatable)]` |
 | `SqlType` | Custom type support for PostgreSQL | Manual impl |
 | `Executor` | Database execution abstraction | Auto-implemented |
