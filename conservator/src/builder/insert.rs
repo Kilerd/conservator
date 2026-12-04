@@ -643,11 +643,9 @@ mod tests {
             "INSERT INTO users (\"email\",\"name\") VALUES ($1,$2) ON CONFLICT (\"email\") WHERE deleted_at IS NULL DO UPDATE SET \"name\" = EXCLUDED.\"name\""
         );
 
+        let update_cols: &[&str] = &["name", "email"];
         let sql_constraint_upsert = InsertBuilder::<DummyEntity, _>::new(sample_create())
-            .on_conflict_do_update(
-                ConflictTarget::constraint("uq_users_email"),
-                &["name", "email"],
-            )
+            .on_conflict_do_update(ConflictTarget::constraint("uq_users_email"), update_cols)
             .build_sql(Some("\"id\""))
             .unwrap();
         assert_eq!(
