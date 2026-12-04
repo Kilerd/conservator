@@ -20,7 +20,7 @@ mod value;
 pub use builder::{
     ConflictTarget, DeleteBuilder, InsertBuilder, InsertManyBuilder, IntoOrderByExpr,
     IntoOrderedField, JoinType, Order, OrderByExpr, OrderedField, RowLockStrength, RowLockWait,
-    SelectBuilder, UpdateBuilder, random,
+    SelectBuilder, SelectColumn, UpdateBuilder, random,
 };
 pub use conn::{
     Connection, DEFAULT_STATEMENT_CACHE_CAPACITY, PooledConnection, SslMode, Transaction,
@@ -28,7 +28,7 @@ pub use conn::{
 pub use error::Error;
 pub use executor::{Executor, TransactionalExecutor};
 pub use expression::{Expression, FieldInfo, Operator, SqlResult, Tuple2, Tuple3, tuple2, tuple3};
-pub use field::{Field, escape_like_pattern};
+pub use field::{CompatibleField, Field, escape_like_pattern};
 #[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
 pub use tokio_postgres_rustls::MakeRustlsConnect;
 pub use value::{IntoValue, Json, SqlType, SqlTypeWrapper, Value};

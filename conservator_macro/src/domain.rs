@@ -145,6 +145,16 @@ pub(crate) fn handler(
         #(#columns_fields),*
     }
 
+    impl #columns_struct_ident {
+        /// Return a copy of this columns descriptor where every field is qualified with the given
+        /// SQL table alias (for aliased JOINs and self-joins).
+        pub const fn aliased(self, alias: &'static str) -> Self {
+            Self {
+                #(#field_idents: self.#field_idents.aliased(alias)),*
+            }
+        }
+    }
+
     impl #ident {
         /// 所有字段的元信息
         pub const COLUMNS: #columns_struct_ident = #columns_struct_ident {

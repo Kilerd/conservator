@@ -131,7 +131,7 @@ User::select()
     .all(&pool)
     .await?;
 
-// Row-level locking (inside a transaction; defaults to OF <primary_table>):
+// Row-level locking (inside a transaction; defaults to OF <primary_table> or OF "<alias>"):
 // .for_update(), .for_no_key_update(), .for_share(), .for_key_share(),
 // .for_update_skip_locked(), .for_update_nowait(),
 // .lock(RowLockStrength::NoKeyUpdate, RowLockWait::SkipLocked),
@@ -146,10 +146,41 @@ Job::select()
     .for_update_skip_locked()
     .optional(&tx)
     .await?;
+
+// JOINs with table aliases, multi-column ON, auto-qualification, and joined projections:
+// Methods: .alias("u"), .join/.left_join/.right_join, .join_as/.left_join_as/.right_join_as,
+// .join_table::<J>/.left_join_table::<J>/.right_join_table::<J>,
+// .join_table_as::<J>/.left_join_table_as::<J>/.right_join_table_as::<J>,
+// .select_column(), .select_column_as(), .select_columns(),
+// <Entity>::COLUMNS.aliased("alias") and Field::aliased("alias") / Field::select_as("alias").
+// Note: When any JOIN or .alias() is present, SELECT/ON/WHERE/GROUP BY/ORDER BY/DISTINCT ON
+// are automatically table-qualified. An unaliased field resolves to the alias of the single
+// FROM/JOIN entry for its table (.alias(), join_as(), or inline "users u"); if that table appears
+// more than once (self-join), unaliased fields are rejected with Error::InvalidQuery, so use
+// .aliased(...) on every column of it. join/join_as table names must be &'static str; prefer
+// join_table::<J>(). eq_col never matches NULL = NULL (use Expression::raw with
+// IS NOT DISTINCT FROM). Expression::raw fragments are never auto-qualified: write "o"."col".
+// select_column*/select_columns do not check SQL types against the DTO (FromSql error at runtime).
+// For complex multi-table JOINs (aggregates, HAVING, window functions, CTEs, or full SQL
+// projection control), prefer #[sql] + #[derive(Selectable)].
+let o = Order::COLUMNS.aliased("o");
+let u = User::COLUMNS.aliased("u");
+let joined: Vec<OrderWithUser> = Order::select()
+    .alias("o")
+    .join_table_as::<User>("u", o.user_id.eq_col(u.id) & o.tenant_id.eq_col(u.tenant_id))
+    .select_column_as(o.id, "order_id")
+    .select_column(o.total)
+    .select_column_as(u.name, "user_name")
+    .filter(o.tenant_id.eq(tenant_id))
+    .order_by(o.id.desc())
+    .returning::<OrderWithUser>()
+    .all(&pool)
+    .await?;
 ```
 
 ### 4. Expression Operators
 - Comparison: `.eq()`, `.ne()`, `.gt()`, `.lt()`, `.gte()`, `.lte()`
+- Column-to-column (for `JOIN ... ON`, type-checked including `Field<Option<T>>` vs `Field<T>`): `.eq_col()`, `.ne_col()`, `.gt_col()`, `.lt_col()`, `.gte_col()`, `.lte_col()`
 - Pattern (on `Field<String>` & `Field<Option<String>>`): `.like("pattern%")`, `.ilike("pattern%")`, `.ilike_escaped(pattern, '\\')`, `.ilike_contains(needle)`, `escape_like_pattern(raw, '\\')`
 - Null checks: `.is_null()`, `.is_not_null()`
 - List / Array: `.in_list(vec![1, 2, 3])` (empty `vec![]` emits `FALSE`), `.eq_any(vec![1, 2, 3])` (`= ANY($n)`), `.eq_any_non_null(vec![...])`

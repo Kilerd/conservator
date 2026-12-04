@@ -3,6 +3,7 @@
 //! 提供类型安全的 SQL WHERE 子句构建。
 
 use crate::Error;
+use crate::builder::RelationScope;
 use crate::field::Field;
 use crate::value::{IntoValue, Value};
 
@@ -15,6 +16,8 @@ pub struct FieldInfo {
     pub table: &'static str,
     /// 是否为主键
     pub is_primary_key: bool,
+    /// 可选表别名（用于带别名的 JOIN / 自连接查询）
+    alias: Option<&'static str>,
 }
 
 impl FieldInfo {
@@ -24,7 +27,26 @@ impl FieldInfo {
             name,
             table,
             is_primary_key,
+            alias: None,
         }
+    }
+
+    /// Return a copy of this field qualified with a SQL table alias (for aliased JOINs and
+    /// self-joins).
+    pub const fn aliased(mut self, alias: &'static str) -> Self {
+        self.alias = Some(alias);
+        self
+    }
+
+    /// Return the explicit table alias if set via [`Self::aliased`].
+    pub const fn table_alias(&self) -> Option<&'static str> {
+        self.alias
+    }
+
+    /// Create a [`SelectColumn`](crate::builder::SelectColumn) selecting this field under an
+    /// explicit output column alias (`AS "alias"`).
+    pub fn select_as(self, alias: impl Into<String>) -> crate::builder::SelectColumn {
+        crate::builder::SelectColumn::with_alias(self, alias)
     }
 
     /// 返回带引号的列名
@@ -32,9 +54,48 @@ impl FieldInfo {
         format!("\"{}\"", self.name)
     }
 
-    /// 返回带表名前缀的完整列引用
+    /// 返回带表名（或表别名）前缀的完整列引用
     pub fn qualified_name(&self) -> String {
-        format!("{}.\"{}\"", self.table, self.name)
+        match self.alias {
+            Some(alias) => format!("\"{}\".\"{}\"", alias.replace('"', "\"\""), self.name),
+            None => format!("{}.\"{}\"", self.table, self.name),
+        }
+    }
+
+    /// Checked SQL column formatting supporting explicit table aliases and, in a `SELECT` with
+    /// JOINs or a primary alias, resolution of unaliased columns through `scope`.
+    pub(crate) fn try_format_sql(
+        &self,
+        use_qualified: bool,
+        scope: Option<&RelationScope>,
+    ) -> Result<String, Error> {
+        if let Some(alias) = self.alias {
+            let quoted_alias = crate::conn::quote_pg_ident(alias)?;
+            return Ok(format!("{}.\"{}\"", quoted_alias, self.name));
+        }
+        if !use_qualified {
+            return Ok(self.quoted_name());
+        }
+        match scope {
+            Some(scope) => scope.qualify(self),
+            None => Ok(self.qualified_name()),
+        }
+    }
+
+    /// Unchecked SQL column formatting (panics on an empty/NUL explicit alias or an ambiguous
+    /// unaliased column; use `try_build()` to handle validation errors without panicking).
+    pub(crate) fn format_sql_unchecked(
+        &self,
+        use_qualified: bool,
+        scope: Option<&RelationScope>,
+    ) -> String {
+        self.try_format_sql(use_qualified, scope)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "invalid column reference in build(): {err}; \
+                     use try_build() to handle errors without panicking"
+                )
+            })
     }
 }
 
@@ -423,6 +484,15 @@ pub enum Expression {
         /// 绑定的参数值（与 fields 一一对应）
         values: Vec<Value>,
     },
+    /// 列间比较表达式: `left_table."col" = right_table."col"`（常用于 `JOIN ... ON`）
+    ColumnComparison {
+        /// 左侧列元信息
+        left: FieldInfo,
+        /// 比较操作符 (=, !=, >, <, >=, <=)
+        operator: Operator,
+        /// 右侧列元信息
+        right: FieldInfo,
+    },
     /// 参数化原始 SQL 条件片段（静态模板，占位符 `{}` / `$?` 或 `$1..$N` 会自动按查询偏移重编号）
     Raw {
         /// 静态原始 SQL 模板
@@ -473,6 +543,18 @@ impl Expression {
         }
     }
 
+    /// Create a column-to-column comparison expression (for example `orders."user_id" = users."id"`).
+    ///
+    /// Prefer the type-checked [`Field::eq_col`](crate::Field::eq_col) / `ne_col` / `gt_col` /
+    /// `lt_col` / `gte_col` / `lte_col` helpers when comparing typed `Domain::COLUMNS` fields.
+    pub fn column_comparison(left: FieldInfo, operator: Operator, right: FieldInfo) -> Self {
+        Expression::ColumnComparison {
+            left,
+            operator,
+            right,
+        }
+    }
+
     /// Create a raw SQL predicate fragment with automatically renumbered bound parameters.
     ///
     /// Useful for PostgreSQL expressions such as `EXISTS (...)` subqueries or JSONB predicates
@@ -499,6 +581,14 @@ impl Expression {
     /// `sql` is restricted to `&'static str` so untrusted runtime strings cannot be formatted into
     /// SQL. For dynamic keys (such as a dynamic JSONB key), bind the key as a parameter instead:
     /// `Expression::raw("\"spec\"->>{} = {}", vec![key.into_value(), val.into_value()])`.
+    ///
+    /// # In JOIN queries
+    ///
+    /// The fragment is emitted verbatim: unlike [`crate::Field`] predicates, its column
+    /// references are never table-qualified, even when a [`crate::SelectBuilder`] has JOINs or
+    /// an alias. Qualify them yourself (for example `"o"."status" = {}`); an unqualified column
+    /// that exists in more than one joined table makes PostgreSQL report
+    /// `column reference "..." is ambiguous`.
     pub fn raw(sql: &'static str, values: Vec<Value>) -> Self {
         Expression::Raw { sql, values }
     }
@@ -508,6 +598,7 @@ impl Expression {
         match self {
             Expression::Comparison { field, .. } => vec![*field],
             Expression::TupleComparison { fields, .. } => fields.clone(),
+            Expression::ColumnComparison { left, right, .. } => vec![*left, *right],
             Expression::Raw { .. } => Vec::new(),
             Expression::And(left, right) | Expression::Or(left, right) => {
                 let mut fields = left.fields();
@@ -581,35 +672,52 @@ impl Expression {
         self.build_internal_with_qualifier(start_param, false)
     }
 
-    /// Checked internal builder supporting `Expression::Raw` validation.
+    /// Checked internal builder supporting `Expression::Raw` and alias validation.
     pub(crate) fn try_build_internal_with_qualifier(
         self,
         start_param: usize,
         use_qualified: bool,
+    ) -> Result<(String, Vec<Value>, usize), Error> {
+        self.try_build_internal_with_context(start_param, use_qualified, None)
+    }
+
+    /// Checked internal builder supporting qualification and primary-table alias resolution.
+    pub(crate) fn try_build_internal_with_context(
+        self,
+        start_param: usize,
+        use_qualified: bool,
+        scope: Option<&RelationScope>,
     ) -> Result<(String, Vec<Value>, usize), Error> {
         match self {
             Expression::Comparison {
                 field,
                 operator,
                 values,
-            } => Ok(build_comparison(
-                field,
-                operator,
-                values,
-                start_param,
-                use_qualified,
-            )),
+            } => try_build_comparison(field, operator, values, start_param, use_qualified, scope),
             Expression::TupleComparison {
                 fields,
                 operator,
                 values,
-            } => Ok(build_tuple_comparison(
+            } => try_build_tuple_comparison(
                 fields,
                 operator,
                 values,
                 start_param,
                 use_qualified,
-            )),
+                scope,
+            ),
+            Expression::ColumnComparison {
+                left,
+                operator,
+                right,
+            } => try_build_column_comparison(
+                left,
+                operator,
+                right,
+                start_param,
+                use_qualified,
+                scope,
+            ),
             Expression::Raw { sql, values } => {
                 let (rendered, next_param) =
                     render_raw_sql_template(sql, values.len(), start_param)?;
@@ -617,9 +725,9 @@ impl Expression {
             }
             Expression::And(left, right) => {
                 let (left_sql, mut left_values, next_param) =
-                    left.try_build_internal_with_qualifier(start_param, use_qualified)?;
+                    left.try_build_internal_with_context(start_param, use_qualified, scope)?;
                 let (right_sql, right_values, next_param) =
-                    right.try_build_internal_with_qualifier(next_param, use_qualified)?;
+                    right.try_build_internal_with_context(next_param, use_qualified, scope)?;
                 left_values.extend(right_values);
                 Ok((
                     format!("({} AND {})", left_sql, right_sql),
@@ -629,9 +737,9 @@ impl Expression {
             }
             Expression::Or(left, right) => {
                 let (left_sql, mut left_values, next_param) =
-                    left.try_build_internal_with_qualifier(start_param, use_qualified)?;
+                    left.try_build_internal_with_context(start_param, use_qualified, scope)?;
                 let (right_sql, right_values, next_param) =
-                    right.try_build_internal_with_qualifier(next_param, use_qualified)?;
+                    right.try_build_internal_with_context(next_param, use_qualified, scope)?;
                 left_values.extend(right_values);
                 Ok((
                     format!("({} OR {})", left_sql, right_sql),
@@ -650,17 +758,16 @@ impl Expression {
         start_param: usize,
         use_qualified: bool,
     ) -> (String, Vec<Value>, usize) {
+        self.build_internal_with_context(start_param, use_qualified, None)
+    }
+
+    pub(crate) fn build_internal_with_context(
+        self,
+        start_param: usize,
+        use_qualified: bool,
+        scope: Option<&RelationScope>,
+    ) -> (String, Vec<Value>, usize) {
         match self {
-            Expression::Comparison {
-                field,
-                operator,
-                values,
-            } => build_comparison(field, operator, values, start_param, use_qualified),
-            Expression::TupleComparison {
-                fields,
-                operator,
-                values,
-            } => build_tuple_comparison(fields, operator, values, start_param, use_qualified),
             Expression::Raw { sql, values } => {
                 let (rendered, next_param) =
                     render_raw_sql_template(sql, values.len(), start_param).unwrap_or_else(|err| {
@@ -673,9 +780,9 @@ impl Expression {
             }
             Expression::And(left, right) => {
                 let (left_sql, mut left_values, next_param) =
-                    left.build_internal_with_qualifier(start_param, use_qualified);
+                    left.build_internal_with_context(start_param, use_qualified, scope);
                 let (right_sql, right_values, next_param) =
-                    right.build_internal_with_qualifier(next_param, use_qualified);
+                    right.build_internal_with_context(next_param, use_qualified, scope);
                 left_values.extend(right_values);
                 (
                     format!("({} AND {})", left_sql, right_sql),
@@ -685,9 +792,9 @@ impl Expression {
             }
             Expression::Or(left, right) => {
                 let (left_sql, mut left_values, next_param) =
-                    left.build_internal_with_qualifier(start_param, use_qualified);
+                    left.build_internal_with_context(start_param, use_qualified, scope);
                 let (right_sql, right_values, next_param) =
-                    right.build_internal_with_qualifier(next_param, use_qualified);
+                    right.build_internal_with_context(next_param, use_qualified, scope);
                 left_values.extend(right_values);
                 (
                     format!("({} OR {})", left_sql, right_sql),
@@ -695,6 +802,14 @@ impl Expression {
                     next_param,
                 )
             }
+            other => other
+                .try_build_internal_with_context(start_param, use_qualified, scope)
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "invalid expression in Expression::build(): {err}; \
+                         use try_build() to handle errors without panicking"
+                    )
+                }),
         }
     }
 
@@ -704,26 +819,61 @@ impl Expression {
     ///
     /// # Panics
     ///
-    /// Panics if the expression contains an invalid [`Expression::Raw`] template. Use
-    /// [`Self::try_build_qualified`] to receive [`Error::InvalidQuery`] instead.
+    /// Panics if the expression contains an invalid [`Expression::Raw`] template, invalid
+    /// column comparison operator, or invalid table alias. Use [`Self::try_build_qualified`]
+    /// to receive [`Error::InvalidQuery`] instead.
     pub fn build_qualified(self) -> SqlResult {
         let (sql, values, _) = self.build_internal_with_qualifier(1, true);
         SqlResult { sql, values }
     }
 }
 
-fn build_comparison(
+fn validate_column_comparison_operator(operator: Operator) -> Result<(), Error> {
+    match operator {
+        Operator::Eq
+        | Operator::Ne
+        | Operator::Gt
+        | Operator::Lt
+        | Operator::Gte
+        | Operator::Lte => Ok(()),
+        other => Err(Error::InvalidQuery(format!(
+            "operator '{}' is not supported for column-to-column comparisons",
+            other.to_sql()
+        ))),
+    }
+}
+
+fn try_build_column_comparison(
+    left: FieldInfo,
+    operator: Operator,
+    right: FieldInfo,
+    start_param: usize,
+    use_qualified: bool,
+    scope: Option<&RelationScope>,
+) -> Result<(String, Vec<Value>, usize), Error> {
+    validate_column_comparison_operator(operator)?;
+    let qualify = use_qualified
+        || left.table_alias().is_some()
+        || right.table_alias().is_some()
+        || left.table != right.table;
+    let left_sql = left.try_format_sql(qualify, scope)?;
+    let right_sql = right.try_format_sql(qualify, scope)?;
+    Ok((
+        format!("{} {} {}", left_sql, operator.to_sql(), right_sql),
+        Vec::new(),
+        start_param,
+    ))
+}
+
+fn try_build_comparison(
     field: FieldInfo,
     operator: Operator,
     values: Vec<Value>,
     start_param: usize,
     use_qualified: bool,
-) -> (String, Vec<Value>, usize) {
-    let field_name = if use_qualified {
-        field.qualified_name()
-    } else {
-        field.quoted_name()
-    };
+    scope: Option<&RelationScope>,
+) -> Result<(String, Vec<Value>, usize), Error> {
+    let field_name = field.try_format_sql(use_qualified, scope)?;
     let param_count = values.len();
     let sql = match operator {
         Operator::IsNull | Operator::IsNotNull => {
@@ -760,34 +910,29 @@ fn build_comparison(
             format!("{} {} ${}", field_name, operator.to_sql(), start_param)
         }
     };
-    (sql, values, start_param + param_count)
+    Ok((sql, values, start_param + param_count))
 }
 
-fn build_tuple_comparison(
+fn try_build_tuple_comparison(
     fields: Vec<FieldInfo>,
     operator: Operator,
     values: Vec<Value>,
     start_param: usize,
     use_qualified: bool,
-) -> (String, Vec<Value>, usize) {
-    let col_list = fields
-        .iter()
-        .map(|f| {
-            if use_qualified {
-                f.qualified_name()
-            } else {
-                f.quoted_name()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
+    scope: Option<&RelationScope>,
+) -> Result<(String, Vec<Value>, usize), Error> {
+    let mut formatted = Vec::with_capacity(fields.len());
+    for f in &fields {
+        formatted.push(f.try_format_sql(use_qualified, scope)?);
+    }
+    let col_list = formatted.join(", ");
     let param_count = values.len();
     let param_list = (0..param_count)
         .map(|i| format!("${}", start_param + i))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!("({}) {} ({})", col_list, operator.to_sql(), param_list);
-    (sql, values, start_param + param_count)
+    Ok((sql, values, start_param + param_count))
 }
 
 /// Two-column row-value tuple helper for PostgreSQL composite cursor comparisons
@@ -1294,5 +1439,56 @@ mod tests {
             result.sql,
             "((\"id\" = $1 AND \"name\" LIKE $2) OR \"email\" IS NULL)"
         );
+    }
+
+    #[test]
+    fn test_column_comparison_and_aliases() {
+        let order_user_id = FieldInfo::new("user_id", "orders", false);
+        let user_id = id_field();
+
+        let expr = Expression::column_comparison(order_user_id, Operator::Eq, user_id);
+        let fields = expr.fields();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].table, "orders");
+        assert_eq!(fields[1].table, "users");
+
+        let built = expr.try_build().unwrap();
+        assert_eq!(built.sql, "orders.\"user_id\" = users.\"id\"");
+        assert!(built.values.is_empty());
+
+        // Aliased columns always use quoted alias prefix
+        let aliased = Expression::column_comparison(
+            order_user_id.aliased("o"),
+            Operator::Ne,
+            user_id.aliased("u"),
+        );
+        let built_aliased = aliased.try_build().unwrap();
+        assert_eq!(built_aliased.sql, "\"o\".\"user_id\" != \"u\".\"id\"");
+
+        // Same-table unaliased comparison stays unqualified when use_qualified = false
+        let sale = FieldInfo::new("sale_price", "products", false);
+        let list = FieldInfo::new("list_price", "products", false);
+        let same_tbl = Expression::column_comparison(sale, Operator::Lt, list);
+        assert_eq!(
+            same_tbl.try_build().unwrap().sql,
+            "\"sale_price\" < \"list_price\""
+        );
+        assert_eq!(
+            Expression::column_comparison(sale, Operator::Lt, list)
+                .try_build_qualified()
+                .unwrap()
+                .sql,
+            "products.\"sale_price\" < products.\"list_price\""
+        );
+
+        // Invalid operator for column comparison returns InvalidQuery
+        let bad_op = Expression::column_comparison(order_user_id, Operator::In, user_id);
+        assert!(matches!(bad_op.try_build(), Err(Error::InvalidQuery(_))));
+
+        // Invalid alias (empty or NUL) returns InvalidQuery
+        let bad_alias = Expression::comparison(user_id.aliased(""), Operator::Eq, Value::new(1));
+        assert!(matches!(bad_alias.try_build(), Err(Error::InvalidQuery(_))));
+        let bad_nul = Expression::comparison(user_id.aliased("u\0x"), Operator::Eq, Value::new(1));
+        assert!(matches!(bad_nul.try_build(), Err(Error::InvalidQuery(_))));
     }
 }

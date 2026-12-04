@@ -1,0 +1,12 @@
+error[E0597]: `table` does not live long enough
+  --> tests/fail/join_dynamic_table_name.rs:12:39
+   |
+11 |     let table = String::from("users");
+   |         ----- binding `table` declared here
+12 |     let _query = Order::select().join(table.as_str(), Expression::raw("TRUE", vec![]));
+   |                  ---------------------^^^^^-------------------------------------------
+   |                  |                    |
+   |                  |                    borrowed value does not live long enough
+   |                  argument requires that `table` is borrowed for `'static`
+13 | }
+   | - `table` dropped here while still borrowed
