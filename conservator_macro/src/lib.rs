@@ -131,8 +131,11 @@ pub fn derive_text_enum_fn(input: TokenStream) -> TokenStream {
 ///
 /// # Rebuilds
 ///
-/// Editing an embedded file triggers a rebuild, but adding or removing a file does not. Add a
-/// build script so Cargo re-runs the build when the directory changes:
+/// Editing an embedded file triggers a rebuild, but adding or removing a file does not: without
+/// a build script, adding a migration and running `cargo build` / `cargo run` silently keeps
+/// using the previously embedded set. Clean builds (CI, Docker) are not affected. Stable proc
+/// macros cannot track a directory (`proc_macro::tracked_path` is nightly-only), so, as with sqlx
+/// and diesel, add a build script that re-runs the build when the directory changes:
 ///
 /// ```ignore
 /// // build.rs

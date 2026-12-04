@@ -323,6 +323,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "regex",
+ "sha2 0.10.9",
  "strum",
  "syn 1.0.109",
  "trybuild",

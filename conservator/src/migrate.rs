@@ -89,8 +89,9 @@ impl Migration {
 
 /// A migration embedded at compile time by [`embed_migrations!`](crate::embed_migrations).
 ///
-/// Not intended to be constructed by hand; use [`Migration::new`] for programmatic migrations.
-#[doc(hidden)]
+/// Implementation detail of the macro expansion, reachable only through `conservator::__private`.
+/// It is not part of the public API and may change in any release; use [`Migration::new`] for
+/// programmatic migrations.
 #[derive(Debug, Clone, Copy)]
 pub struct EmbeddedMigration {
     pub version: i64,
@@ -135,6 +136,48 @@ pub enum MigrateError {
 const MIGRATION_LOCK_ID: i64 = 0x3d32ad9e * 0x636f6e73; // "conservator" hash
 
 /// Database migrator
+///
+/// # Examples
+///
+/// Migrations defined in code, loaded from a directory at runtime, or embedded at compile time:
+///
+/// ```no_run
+/// use conservator::{Migration, Migrator, PooledConnection};
+///
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let pool = PooledConnection::from_url("postgres://user:pass@localhost:5432/dbname")?;
+/// let mut conn = pool.get().await?;
+///
+/// let mut migrator = Migrator::new();
+/// migrator.add_migration(Migration::new(1, "create_users", "CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT)"));
+/// migrator.add_migration(Migration::new(2, "add_email", "ALTER TABLE users ADD COLUMN email TEXT"));
+/// let report = migrator.run(&mut conn).await?;
+/// println!("Applied {} migrations", report.applied.len());
+///
+/// Migrator::from_path("./migrations")?.run(&mut conn).await?;
+///
+/// // Path relative to the crate's CARGO_MANIFEST_DIR (usually "migrations")
+/// conservator::embed_migrations!("tests/migrations").run(&mut conn).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Transactions and locking
+///
+/// - Each migration runs in its own transaction, in both lock modes. A run is not atomic as a
+///   whole: if a migration fails, it is rolled back and the run stops, but the migrations before
+///   it stay committed.
+/// - The default session-level lock (`pg_advisory_lock`) is held for the whole run, so a
+///   concurrent runner waits until this one has finished. With
+///   [`Self::set_use_xact_advisory_lock`] the lock only covers one transaction at a time, so
+///   concurrent runners share the work: each [`MigrateReport`] lists only the migrations that
+///   runner applied, but once `run` returns `Ok`, every migration is committed.
+/// - In transaction-lock mode, the dirty-state and missing-source checks run only in the first
+///   transaction. During a rolling deploy, an instance with an older migration set may therefore
+///   not notice versions that a newer instance applies while it is running.
+/// - Migration SQL must not contain `BEGIN` / `COMMIT`. In transaction-lock mode a `COMMIT` would
+///   also release the lock early.
+/// - Both modes use the same lock key, so runners in different modes still exclude each other.
 #[derive(Debug)]
 pub struct Migrator {
     migrations: Vec<Migration>,
@@ -161,8 +204,7 @@ impl Migrator {
 
     /// Build a migrator from migrations embedded by
     /// [`embed_migrations!`](crate::embed_migrations).
-    #[doc(hidden)]
-    pub fn from_embedded(embedded: &[EmbeddedMigration]) -> Self {
+    fn from_embedded(embedded: &[EmbeddedMigration]) -> Self {
         let mut migrations: Vec<Migration> = embedded
             .iter()
             .map(|m| {
@@ -203,6 +245,8 @@ impl Migrator {
     pub fn from_path<P: AsRef<Path>>(path: P) -> Result<Self, MigrateError> {
         let path = path.as_ref();
         let mut migrations = Vec::new();
+        let mut file_names: std::collections::HashMap<i64, String> =
+            std::collections::HashMap::new();
 
         for entry in fs::read_dir(path)? {
             let entry = entry?;
@@ -245,6 +289,12 @@ impl Migrator {
                 .trim_end_matches(".sql")
                 .trim_end_matches(".up")
                 .replace('_', " ");
+
+            if let Some(previous) = file_names.insert(version, file_name.to_string()) {
+                return Err(MigrateError::InvalidFilename(format!(
+                    "duplicate migration version {version}: '{previous}' and '{file_name}'"
+                )));
+            }
 
             let sql = fs::read_to_string(&file_path)?;
             migrations.push(Migration::new(version, description, sql));
@@ -291,21 +341,33 @@ impl Migrator {
     /// migrations, then each pending migration is applied in its own transaction after
     /// re-checking that a concurrent runner has not applied it in the meantime.
     ///
-    /// Has no effect when [`Self::set_locking`] is `false`.
+    /// Has no effect when [`Self::set_locking`] is `false`. See
+    /// [Transactions and locking](Self#transactions-and-locking) for how the two modes differ
+    /// across a whole run.
     ///
     /// # Example
+    ///
+    /// Behind PgBouncer, either use transaction-scoped locks or migrate over a direct connection
+    /// that bypasses PgBouncer and keeps the default session lock:
     ///
     /// ```no_run
     /// use conservator::{Migrator, PooledConnection};
     ///
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// // Connection string pointing at PgBouncer in transaction pooling mode
-    /// let pool = PooledConnection::from_url("postgres://app:secret@pgbouncer:6432/app")?;
-    /// let mut conn = pool.get().await?;
+    /// // pgbouncer.ini: pool_mode = transaction, max_prepared_statements = 200
+    /// let pool = PooledConnection::from_url("postgres://app:secret@pgbouncer:6432/app")?
+    ///     .with_statement_cache_capacity(128);
+    /// let worker_pool = pool.clone();
     ///
-    /// let mut migrator = Migrator::from_path("./migrations")?;
+    /// let mut migrator = conservator::embed_migrations!("tests/migrations");
     /// migrator.set_use_xact_advisory_lock(true);
-    /// migrator.run(&mut conn).await?;
+    /// migrator.run(&mut pool.get().await?).await?;
+    ///
+    /// // Or: a direct connection to PostgreSQL itself
+    /// let direct = PooledConnection::from_url(&std::env::var("DATABASE_DIRECT_URL")?)?;
+    /// let mut conn = direct.get().await?;
+    /// Migrator::from_path("./migrations")?.run(&mut conn).await?;
+    /// # drop(worker_pool);
     /// # Ok(())
     /// # }
     /// ```
@@ -589,6 +651,14 @@ impl Migrator {
     }
 }
 
+/// Build a [`Migrator`] from an [`embed_migrations!`](crate::embed_migrations) expansion.
+///
+/// Implementation detail of the macro, reachable only through `conservator::__private`; not part
+/// of the public API.
+pub fn migrator_from_embedded(embedded: &[EmbeddedMigration]) -> Migrator {
+    Migrator::from_embedded(embedded)
+}
+
 impl Default for Migrator {
     fn default() -> Self {
         Self::new()
@@ -654,6 +724,26 @@ mod tests {
 
         assert_eq!(m1.checksum, m2.checksum);
         assert_ne!(m1.checksum, m3.checksum);
+    }
+
+    #[test]
+    fn test_from_path_rejects_duplicate_versions() {
+        let dir = std::env::temp_dir().join(format!(
+            "conservator_from_path_duplicate_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("0001_a.sql"), "SELECT 1;").unwrap();
+        fs::write(dir.join("01_b.sql"), "SELECT 1;").unwrap();
+
+        let err = Migrator::from_path(&dir).unwrap_err();
+        assert!(
+            matches!(&err, MigrateError::InvalidFilename(msg) if msg.contains("duplicate migration version 1")),
+            "{err}"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

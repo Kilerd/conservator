@@ -20,6 +20,10 @@ fn get_container() -> &'static Container<'static, Postgres> {
 }
 
 async fn setup_test_db() -> PooledConnection {
+    setup_test_db_with_pool_size(2).await
+}
+
+async fn setup_test_db_with_pool_size(max_size: usize) -> PooledConnection {
     let container = get_container();
     let port = container.get_host_port_ipv4(5432);
     let db_num = DB_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -60,7 +64,7 @@ async fn setup_test_db() -> PooledConnection {
     test_config.password = Some("postgres".to_string());
     test_config.dbname = Some(db_name);
     test_config.pool = Some(PoolConfig {
-        max_size: 2,
+        max_size,
         ..Default::default()
     });
     PooledConnection::from_config(test_config).unwrap()
@@ -432,4 +436,121 @@ async fn test_xact_advisory_lock_detects_checksum_mismatch() {
     modified.add_migration(Migration::new(1, "create", "CREATE TABLE t (id BIGINT)"));
     let err = modified.run(&mut conn).await.unwrap_err();
     assert!(matches!(err, MigrateError::ChecksumMismatch(1)));
+}
+
+#[tokio::test]
+async fn test_xact_advisory_lock_failure_keeps_earlier_and_skips_later_migrations() {
+    let pool = setup_test_db().await;
+    let mut conn = pool.get().await.unwrap();
+
+    let mut migrator = Migrator::new();
+    migrator.set_use_xact_advisory_lock(true);
+    migrator.add_migration(Migration::new(1, "first", "CREATE TABLE first_ok (id INT)"));
+    migrator.add_migration(Migration::new(
+        2,
+        "broken",
+        "CREATE TABLE second_broken (id INT); SELECT * FROM missing_table",
+    ));
+    migrator.add_migration(Migration::new(
+        3,
+        "third",
+        "CREATE TABLE third_never (id INT)",
+    ));
+
+    let err = migrator.run(&mut conn).await.unwrap_err();
+    assert!(matches!(err, MigrateError::Database(_)), "{err}");
+
+    // v1 stays committed, v2 is rolled back without a history row, v3 never runs
+    assert_eq!(
+        count(&conn, "SELECT COUNT(*) FROM _conservator_migrations").await,
+        1
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM _conservator_migrations WHERE version = 1 AND success"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM information_schema.tables \
+             WHERE table_name IN ('first_ok', 'second_broken', 'third_never')"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_xact_advisory_lock_rechecks_history_after_waiting() {
+    // Same key as the migrator's lock
+    const MIGRATION_LOCK_ID: i64 = 0x3d32ad9e * 0x636f6e73;
+
+    let pool = setup_test_db_with_pool_size(3).await;
+    let holder = pool.get().await.unwrap();
+    let mut conn_a = pool.get().await.unwrap();
+    let mut conn_b = pool.get().await.unwrap();
+
+    use std::ops::Deref;
+    let holder_client: &tokio_postgres::Client = holder.client().deref();
+    holder_client
+        .execute("SELECT pg_advisory_lock($1)", &[&MIGRATION_LOCK_ID])
+        .await
+        .unwrap();
+
+    let mut migrator = Migrator::new();
+    migrator.set_use_xact_advisory_lock(true);
+    for version in 1..=3 {
+        migrator.add_migration(Migration::new(
+            version,
+            format!("step {version}"),
+            format!("CREATE TABLE recheck_{version} (id INT)"),
+        ));
+    }
+
+    // Release the lock only once both runners wait for it. Their first transactions then run
+    // one after the other before any migration is applied, so both start from an empty history
+    // and every skip has to come from the re-check under the lock.
+    let release = async {
+        loop {
+            let waiting: i64 = holder_client
+                .query_one(
+                    "SELECT COUNT(*) FROM pg_locks \
+                     WHERE locktype = 'advisory' AND NOT granted \
+                     AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        holder_client
+            .execute("SELECT pg_advisory_unlock($1)", &[&MIGRATION_LOCK_ID])
+            .await
+            .unwrap();
+    };
+
+    let (a, b, ()) = tokio::join!(
+        migrator.run(&mut conn_a),
+        migrator.run(&mut conn_b),
+        release
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.applied.len() + b.applied.len(), 3);
+    assert_eq!(a.skipped + b.skipped, 3);
+    assert_eq!(
+        count(
+            &conn_a,
+            "SELECT COUNT(*) FROM _conservator_migrations WHERE success"
+        )
+        .await,
+        3
+    );
 }

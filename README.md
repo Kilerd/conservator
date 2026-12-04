@@ -664,7 +664,15 @@ let migrator = Migrator::from_path("./migrations")?;
 migrator.run(&mut conn).await?;
 ```
 
-Each migration runs in its own transaction and is recorded in `_conservator_migrations` with the SHA-256 of its SQL; a later run fails with `MigrateError::ChecksumMismatch` if an applied file was edited. By default `run` holds a session-level advisory lock (`pg_advisory_lock`) for the whole run, so several instances starting at once apply each migration exactly once.
+Each migration runs in its own transaction and is recorded in `_conservator_migrations` with the SHA-256 of its SQL; a later run fails with `MigrateError::ChecksumMismatch` if an applied file was edited. A run is not atomic as a whole: when a migration fails it is rolled back and the run stops, but the migrations before it stay committed. Migration SQL must not contain `BEGIN` / `COMMIT`. `from_path` rejects two files with the same version (`MigrateError::InvalidFilename`).
+
+By default `run` holds a session-level advisory lock (`pg_advisory_lock`) for the whole run, so several instances starting at once apply each migration exactly once, one runner after the other. With `set_use_xact_advisory_lock(true)` the lock (`pg_advisory_xact_lock`) covers one transaction at a time instead:
+
+- concurrent runners share the work, and each `MigrateReport` lists only what that runner applied; once `run` returns `Ok`, every migration is committed;
+- the dirty-state and missing-source checks run only in the first transaction, so during a rolling deploy an instance with an older migration set may not notice versions a newer instance applies meanwhile;
+- a `COMMIT` inside migration SQL would also release the lock early.
+
+Both modes use the same lock key, so runners in different modes still exclude each other.
 
 ### Embedding migrations in the binary
 
@@ -678,7 +686,14 @@ migrator.run(&mut conn).await?;
 
 - File selection matches `Migrator::from_path` (`<VERSION>_<DESCRIPTION>.sql`, sorted by version; other files, names without `_`, and `*.down.*` files are skipped), and the SHA-256 of each file is computed at compile time. Checksums are identical to the ones `from_path` records, so switching an existing database from `from_path` to `embed_migrations!` keeps validating.
 - A missing directory, a version that is not an `i64`, or two files with the same version are compile errors.
-- Editing an embedded file triggers a rebuild, but adding or removing a file does not. Add a `build.rs` containing `println!("cargo:rerun-if-changed=migrations");` so new migrations are picked up.
+- Editing an embedded file triggers a rebuild, but adding or removing a file does not: without a build script, adding a migration and running `cargo build` / `cargo run` **silently keeps using the previously embedded set** (clean builds in CI or Docker are not affected). Stable proc macros cannot track a directory (`proc_macro::tracked_path` is nightly-only), so, as with sqlx and diesel, add a `build.rs` next to `Cargo.toml`:
+
+  ```rust
+  // build.rs
+  fn main() {
+      println!("cargo:rerun-if-changed=migrations");
+  }
+  ```
 
 ## Using with PgBouncer (transaction pooling)
 
@@ -699,7 +714,7 @@ let pool = PooledConnection::from_url("postgres://app:secret@pgbouncer:6432/app"
 let worker_pool = pool.clone();
 ```
 
-**Migrations.** The default session-level migration lock is taken and released by separate statements, which PgBouncer may send to different server connections, leaking the lock. Either switch the migrator to transaction-scoped locks (`pg_advisory_xact_lock`, released by each migration transaction's `COMMIT` / `ROLLBACK`):
+**Migrations.** The default session-level migration lock is taken and released by separate statements, which PgBouncer may send to different server connections, leaking the lock. (See [Native Migration System](#native-migration-system) for how the two lock modes differ over a whole run.) Either switch the migrator to transaction-scoped locks (`pg_advisory_xact_lock`, released by each migration transaction's `COMMIT` / `ROLLBACK`):
 
 ```rust
 let mut migrator = conservator::embed_migrations!("migrations");

@@ -34,11 +34,16 @@ pub use tokio_postgres_rustls::MakeRustlsConnect;
 pub use value::{IntoValue, Json, SqlType, SqlTypeWrapper, Value};
 
 // Native migration support
-#[doc(hidden)]
-pub use migrate::EmbeddedMigration;
 pub use migrate::{
     AppliedInfo, AppliedMigration, MigrateError, MigrateReport, Migration, Migrator,
 };
+
+/// Items used by macro expansions (`embed_migrations!`). Not part of the public API: they are
+/// exempt from semver and may change or disappear in any release.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::migrate::{EmbeddedMigration, migrator_from_embedded};
+}
 
 pub type SingleNumberRow = (i32,);
 

@@ -46,7 +46,7 @@ pub fn handler(input: TokenStream) -> Result<TokenStream, (Span, String)> {
         })?;
         let checksum = file.checksum.iter();
         entries.push(quote! {
-            ::conservator::EmbeddedMigration {
+            ::conservator::__private::EmbeddedMigration {
                 version: #version,
                 description: #description,
                 sql: ::core::include_str!(#path),
@@ -56,7 +56,7 @@ pub fn handler(input: TokenStream) -> Result<TokenStream, (Span, String)> {
     }
 
     Ok(quote! {
-        ::conservator::Migrator::from_embedded(&[#(#entries),*])
+        ::conservator::__private::migrator_from_embedded(&[#(#entries),*])
     })
 }
 
