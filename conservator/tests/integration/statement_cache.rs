@@ -336,9 +336,13 @@ async fn test_ddl_cached_plan_changed_retries_outside_tx_and_evicts_inside_tx() 
     let mut conn = pool.get().await.unwrap();
     let select_star = "SELECT * FROM items WHERE id = $1";
 
-    // 1. Prime cache with SELECT * (2 columns: id, name)
-    let row_before = conn.query_one(select_star, &[&pk]).await.unwrap();
-    assert_eq!(row_before.len(), 2);
+    // 1. Prime cache with SELECT * (2 columns: id, name). Drop the returned `Row` once
+    //    inspected because `tokio_postgres::Row` holds an `Arc` to its `Statement` (delaying
+    //    server-side `Close` until all `Row` clones referencing that statement are dropped).
+    {
+        let row_before = conn.query_one(select_star, &[&pk]).await.unwrap();
+        assert_eq!(row_before.len(), 2);
+    }
     assert_eq!(conn.client().statement_cache.size(), 1);
 
     // 2. Alter schema so cached SELECT * plan triggers SQLSTATE 0A000
@@ -348,9 +352,11 @@ async fn test_ddl_cached_plan_changed_retries_outside_tx_and_evicts_inside_tx() 
         .unwrap();
 
     // Outside a transaction, query_one automatically evicts the stale entry and retries once
-    let row_after = conn.query_one(select_star, &[&pk]).await.unwrap();
-    assert_eq!(row_after.len(), 3);
-    assert_eq!(row_after.get::<_, String>("extra"), "v1");
+    {
+        let row_after = conn.query_one(select_star, &[&pk]).await.unwrap();
+        assert_eq!(row_after.len(), 3);
+        assert_eq!(row_after.get::<_, String>("extra"), "v1");
+    }
     assert_eq!(conn.client().statement_cache.size(), 1);
     assert_eq!(server_prepared_statement_count(&conn).await, 1);
 
@@ -359,18 +365,22 @@ async fn test_ddl_cached_plan_changed_retries_outside_tx_and_evicts_inside_tx() 
         .batch_execute("ALTER TABLE items ADD COLUMN note TEXT NOT NULL DEFAULT 'n1'")
         .await
         .unwrap();
-    let rows_after = conn.query(select_star, &[&pk]).await.unwrap();
-    assert_eq!(rows_after.len(), 1);
-    assert_eq!(rows_after[0].len(), 4);
-    assert_eq!(rows_after[0].get::<_, String>("note"), "n1");
+    {
+        let rows_after = conn.query(select_star, &[&pk]).await.unwrap();
+        assert_eq!(rows_after.len(), 1);
+        assert_eq!(rows_after[0].len(), 4);
+        assert_eq!(rows_after[0].get::<_, String>("note"), "n1");
+    }
 
     conn.client()
         .batch_execute("ALTER TABLE items ADD COLUMN active BOOLEAN NOT NULL DEFAULT true")
         .await
         .unwrap();
-    let opt_after = conn.query_opt(select_star, &[&pk]).await.unwrap().unwrap();
-    assert_eq!(opt_after.len(), 5);
-    assert!(opt_after.get::<_, bool>("active"));
+    {
+        let opt_after = conn.query_opt(select_star, &[&pk]).await.unwrap().unwrap();
+        assert_eq!(opt_after.len(), 5);
+        assert!(opt_after.get::<_, bool>("active"));
+    }
 
     // 3. Inside a transaction: DDL makes cached SELECT * stale -> must evict and return 0A000
     //    error without retrying (transaction is aborted by PostgreSQL).
