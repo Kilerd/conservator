@@ -255,6 +255,7 @@ impl PooledConnection {
             deadpool_postgres::SslMode::Disable => SslMode::Disable,
             deadpool_postgres::SslMode::Prefer => SslMode::Prefer,
             deadpool_postgres::SslMode::Require => SslMode::Require,
+            _ => SslMode::Require,
         });
         Self::create_pool_for_ssl_mode(config, ssl_mode)
     }
