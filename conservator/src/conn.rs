@@ -522,6 +522,26 @@ fn validate_ssl_mode_and_root_cert(
     }
 }
 
+/// Build a `tokio_postgres::Config` from `deadpool_postgres::Config`, explicitly forwarding
+/// fields that `deadpool-postgres` 0.14.x exposes on `Config` but omits in `get_pg_config()`.
+fn build_pg_config(
+    config: &Config,
+) -> Result<tokio_postgres::Config, deadpool_postgres::CreatePoolError> {
+    let mut pg_config = config
+        .get_pg_config()
+        .map_err(deadpool_postgres::CreatePoolError::Config)?;
+    if let Some(channel_binding) = config.channel_binding {
+        pg_config.channel_binding(channel_binding.into());
+    }
+    if let Some(target_session_attrs) = config.target_session_attrs {
+        pg_config.target_session_attrs(target_session_attrs.into());
+    }
+    if let Some(load_balance_hosts) = config.load_balance_hosts {
+        pg_config.load_balance_hosts(load_balance_hosts.into());
+    }
+    Ok(pg_config)
+}
+
 /// Default per-connection maximum number of cached prepared statements.
 ///
 /// When a connection's prepared statement cache exceeds this capacity, the least-recently-used
@@ -978,7 +998,14 @@ impl PooledConnection {
         T::TlsConnect: Sync + Send,
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
-        let pool = config.create_pool(Some(Runtime::Tokio1), tls)?;
+        let pg_config = build_pg_config(&config)?;
+        let manager =
+            deadpool_postgres::Manager::from_config(pg_config, tls, config.get_manager_config());
+        let pool = Pool::builder(manager)
+            .config(config.get_pool_config())
+            .runtime(Runtime::Tokio1)
+            .build()
+            .map_err(deadpool_postgres::CreatePoolError::Build)?;
         Ok(Self {
             pool,
             statement_cache_enabled: true,
@@ -1955,18 +1982,36 @@ mod tests {
             assert!(matches!(err, Error::UrlParse(_)));
         }
 
-        // channel_binding maps disable/prefer/require; rejects others
-        for (val, expected) in [
-            ("disable", deadpool_postgres::ChannelBinding::Disable),
-            ("prefer", deadpool_postgres::ChannelBinding::Prefer),
-            ("require", deadpool_postgres::ChannelBinding::Require),
-            ("REQUIRE", deadpool_postgres::ChannelBinding::Require),
+        // channel_binding maps disable/prefer/require and propagates into tokio_postgres::Config
+        for (val, expected, expected_pg) in [
+            (
+                "disable",
+                deadpool_postgres::ChannelBinding::Disable,
+                tokio_postgres::config::ChannelBinding::Disable,
+            ),
+            (
+                "prefer",
+                deadpool_postgres::ChannelBinding::Prefer,
+                tokio_postgres::config::ChannelBinding::Prefer,
+            ),
+            (
+                "require",
+                deadpool_postgres::ChannelBinding::Require,
+                tokio_postgres::config::ChannelBinding::Require,
+            ),
+            (
+                "REQUIRE",
+                deadpool_postgres::ChannelBinding::Require,
+                tokio_postgres::config::ChannelBinding::Require,
+            ),
         ] {
             let url = format!(
                 "postgres://alice:secret@localhost:5432/app_db?sslmode=require&channel_binding={val}"
             );
             let parsed = parse_url_to_config(&url).unwrap();
             assert_eq!(parsed.config.channel_binding, Some(expected));
+            let pg_cfg = build_pg_config(&parsed.config).unwrap();
+            assert_eq!(pg_cfg.get_channel_binding(), expected_pg);
         }
         assert!(matches!(
             parse_url_to_config(

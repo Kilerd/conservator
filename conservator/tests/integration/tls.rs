@@ -611,9 +611,10 @@ HBA\n";
             .get()
             .await
             .expect_err("sslmode=disable&channel_binding=require must fail authentication");
+        let cb_err_chain = format_error_chain(&cb_err).to_lowercase();
         assert!(
-            matches!(cb_err, Error::Pool(_)),
-            "expected connection/auth error for channel_binding=require over plaintext, got: {cb_err:?}"
+            matches!(cb_err, Error::Pool(_)) && cb_err_chain.contains("channel binding"),
+            "expected channel-binding auth error over plaintext, got: {cb_err_chain}"
         );
     }
 }
