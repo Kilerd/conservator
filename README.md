@@ -79,7 +79,8 @@ Notes:
 - `sslrootcert=system` maps to bundled Mozilla `webpki-roots` (rather than reading the OS trust store as `libpq` does) and, matching `libpq`, requires (and defaults an omitted `sslmode` to) `sslmode=verify-full`; weaker modes (`disable`, `prefer`, `require`, `verify-ca`) return `Error::UrlParse`.
 - `sslmode=verify-ca` requires an explicit PEM file path via `sslrootcert` (omitting it returns `Error::UrlParse` so public CAs are never trusted without hostname verification).
 - `sslnegotiation=postgres` and `sslnegotiation=direct` are accepted (`direct` falls back to standard PostgreSQL `SSLRequest` negotiation without weakening TLS verification, and requires `require`, `verify-ca`, or `verify-full`, matching `libpq`); other values or weak `sslmode` combinations return `Error::UrlParse`.
-- `channel_binding=disable|prefer|require` is mapped to `deadpool_postgres::Config::channel_binding`.
+- `channel_binding=disable|prefer|require` is mapped to `deadpool_postgres::Config::channel_binding` (and explicitly forwarded into `tokio_postgres::Config` alongside `target_session_attrs` and `load_balance_hosts`).
+- **MSRV note for `tls-rustls`**: Enabling `tls-rustls` pulls in `tokio-postgres-rustls` `0.14` → `sha2` `0.11`, whose newer patch releases (`0.11.1+`) require Rust 1.88. Downstream workspaces using Cargo `resolver = "2"` on Rust 1.85–1.87 should switch to `resolver = "3"` (or `incompatible-rust-versions = "fallback"`) or pin `sha2 = "=0.11.0"` (`cargo update -p sha2 --precise 0.11.0`).
 - Unsupported `libpq` security/routing parameters (`sslcert`, `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`, `host`) return `Error::UrlParse` rather than being silently ignored; remove them from the URL and use `PooledConnection::from_config` / `from_config_with_tls` instead.
 - For client certificates (mTLS) or advanced `rustls` settings, pass a custom connector via `PooledConnection::from_url_with_tls(url, tls)` or `PooledConnection::from_config_with_tls(config, tls)`. When constructing a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider(...)` so applications with multiple crypto providers in their dependency graph do not panic.
 
@@ -214,9 +215,17 @@ let summaries: Vec<UserSummary> = User::select()
     .await?;
 ```
 
-### INSERT
+### INSERT & Upsert (`ON CONFLICT`)
 
 ```rust
+use conservator::ConflictTarget;
+
+// Single insert - returning affected row count (no RETURNING)
+let affected = CreateUser { name: "test".into(), email: "a@b.com".into() }
+    .insert::<User>()
+    .execute(&pool)
+    .await?;
+
 // Single insert - returning primary key
 let pk = CreateUser { name: "test".into(), email: "a@b.com".into() }
     .insert::<User>()
@@ -229,14 +238,38 @@ let user = CreateUser { name: "test".into(), email: "a@b.com".into() }
     .returning_entity(&pool)
     .await?;
 
-// Batch insert
+// Idempotent insert (safe inside transactions; returns Ok(None) on conflict without aborting tx)
+let maybe_user = CreateUser { name: "test".into(), email: "a@b.com".into() }
+    .insert::<User>()
+    .on_conflict_do_nothing(ConflictTarget::columns(["email"]))
+    .returning_entity_optional(&pool)
+    .await?;
+
+// Partial unique index or named constraint target + DO UPDATE (upsert)
+let upserted = CreateUser { name: "updated".into(), email: "a@b.com".into() }
+    .insert::<User>()
+    .on_conflict_do_update(
+        ConflictTarget::columns_where(["email"], "deleted_at IS NULL"),
+        ["name"],
+    )
+    .returning_entity(&pool)
+    .await?;
+// Also supports ConflictTarget::Any (DO NOTHING only) and ConflictTarget::constraint("uq_users_email")
+
+// Batch insert (also supports .on_conflict_do_nothing / .on_conflict_do_update)
 let pks = User::insert_many(vec![
     CreateUser { name: "a".into(), email: "a@b.com".into() },
     CreateUser { name: "b".into(), email: "b@b.com".into() },
 ])
+.on_conflict_do_nothing(ConflictTarget::columns(["email"]))
 .returning_pk(&pool)
 .await?;  // Vec<i32>
 ```
+
+**Notes on `ON CONFLICT`:**
+- `ConflictTarget::columns_where` / `ConflictTarget::ColumnsWhere` only accept `&'static str` predicates so runtime strings cannot be interpolated into SQL.
+- Every column in `on_conflict_do_update`'s `update_columns` must be present in the `Creatable` `INSERT` column list (validated at build time with `Error::InvalidQuery`): in PostgreSQL, `EXCLUDED` evaluates omitted columns to their column default or `NULL`, which would silently overwrite existing data.
+- PostgreSQL rejects a single `INSERT ... ON CONFLICT DO UPDATE` statement that affects the same target row twice in one batch with SQLSTATE `21000` (`SqlState::CARDINALITY_VIOLATION` — *"cannot affect row a second time"*). Deduplicate input rows by the conflict key before calling `insert_many(...).on_conflict_do_update(...)` (`on_conflict_do_nothing` is unaffected).
 
 ### UPDATE
 
@@ -357,11 +390,28 @@ User::COLUMNS.id.desc()       // Descending
 | `f32`, `f64` | `REAL`, `DOUBLE PRECISION` |
 | `bool` | `BOOLEAN` |
 | `String` | `TEXT`, `VARCHAR` |
+| `Vec<u8>` | `BYTEA` |
+| `Vec<bool>`, `Vec<i16/i32/i64>`, `Vec<f32/f64>`, `Vec<String>`, `Vec<Uuid>` | `BOOL[]`, `INT2/4/8[]`, `FLOAT4/8[]`, `TEXT[]`, `UUID[]` |
 | `uuid::Uuid` | `UUID` |
-| `chrono::DateTime<Utc>` | `TIMESTAMPTZ` |
+| `chrono::NaiveDate`, `NaiveTime`, `NaiveDateTime` | `DATE`, `TIME`, `TIMESTAMP` |
+| `chrono::DateTime<Utc/Local/FixedOffset>` | `TIMESTAMPTZ` |
 | `rust_decimal::Decimal` | `NUMERIC` |
-| `serde_json::Value` | `JSONB` |
+| `serde_json::Value`, `conservator::Json<T>` | `JSON`, `JSONB` |
 | `Option<T>` | Nullable columns |
+
+### Error Classification
+
+`conservator::Error` exposes PostgreSQL SQLSTATE and constraint helpers (`conservator::SqlState` is re-exported):
+
+```rust
+if let Err(err) = create_user.insert::<User>().execute(&pool).await {
+    if err.is_unique_violation() && err.constraint_name() == Some("uq_users_email") {
+        // Handle duplicate email (SQLSTATE 23505)
+    } else if err.is_foreign_key_violation() || err.is_check_violation() {
+        // Handle FK (23503) or CHECK (23514) violation; inspect err.sql_state() for others
+    }
+}
+```
 
 ## Custom Types with `SqlType`
 

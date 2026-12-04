@@ -4,8 +4,9 @@ extern crate self as conservator;
 use async_trait::async_trait;
 pub use conservator_macro::{Creatable, Domain, Selectable, TextEnum, sql};
 
-// Re-export tokio_postgres types used by macros
+// Re-export tokio_postgres types used by macros and error classification
 pub use tokio_postgres::Row;
+pub use tokio_postgres::error::SqlState;
 
 mod builder;
 mod conn;
@@ -17,9 +18,9 @@ mod migrate;
 mod value;
 
 pub use builder::{
-    DeleteBuilder, InsertBuilder, InsertManyBuilder, IntoOrderByExpr, IntoOrderedField, JoinType,
-    Order, OrderByExpr, OrderedField, RowLockStrength, RowLockWait, SelectBuilder, UpdateBuilder,
-    random,
+    ConflictTarget, DeleteBuilder, InsertBuilder, InsertManyBuilder, IntoOrderByExpr,
+    IntoOrderedField, JoinType, Order, OrderByExpr, OrderedField, RowLockStrength, RowLockWait,
+    SelectBuilder, UpdateBuilder, random,
 };
 pub use conn::{
     Connection, DEFAULT_STATEMENT_CACHE_CAPACITY, PooledConnection, SslMode, Transaction,
@@ -30,7 +31,7 @@ pub use expression::{Expression, FieldInfo, Operator, SqlResult};
 pub use field::Field;
 #[cfg(feature = "tls-rustls")]
 pub use tokio_postgres_rustls::MakeRustlsConnect;
-pub use value::{IntoValue, SqlType, SqlTypeWrapper, Value};
+pub use value::{IntoValue, Json, SqlType, SqlTypeWrapper, Value};
 
 // Native migration support
 pub use migrate::{

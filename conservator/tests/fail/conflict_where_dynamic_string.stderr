@@ -1,0 +1,17 @@
+error[E0308]: mismatched types
+ --> tests/fail/conflict_where_dynamic_string.rs:5:60
+  |
+5 |     let _target = ConflictTarget::columns_where(["email"], dynamic_predicate);
+  |                   -----------------------------            ^^^^^^^^^^^^^^^^^ expected `&str`, found `String`
+  |                   |
+  |                   arguments to this function are incorrect
+  |
+note: associated function defined here
+ --> src/builder/insert.rs
+  |
+  |     pub fn columns_where<I, S>(columns: I, predicate: &'static str) -> Self
+  |            ^^^^^^^^^^^^^
+help: consider borrowing here
+  |
+5 |     let _target = ConflictTarget::columns_where(["email"], &dynamic_predicate);
+  |                                                            +
