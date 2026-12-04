@@ -38,15 +38,20 @@ fn parse_dollar_quote_tag(bytes: &[u8], start: usize) -> Option<usize> {
 /// in a single lexical pass.
 ///
 /// Preserves SQL literals (`'...'`, `E'...'`, `$$...$$`), quoted identifiers (`"..."`),
-/// line/block comments (`--`, `/* ... */`), PostgreSQL casts (`::type`), and array slices (`[1:3]`).
-/// Parameter indices are deterministic (assigned in first-appearance order) and repeated
-/// references to the same parameter reuse the same `$N` placeholder without prefix collisions.
-fn replace_named_params(sql: &str) -> (String, Vec<String>) {
+/// line/block comments (`--`, `/* ... */`), PostgreSQL casts (`::type`), and numeric array
+/// slices (`[1:3]`). Parameter indices are deterministic (assigned in first-appearance order)
+/// and repeated references to the same parameter reuse the same `$N` placeholder without
+/// prefix collisions.
+///
+/// Returns `Err` if manual positional placeholders (`$1`, `$2`, ...) appear outside literals
+/// and comments, preventing accidental mixing with `:param` placeholders.
+fn replace_named_params(sql: &str) -> Result<(String, Vec<String>), &'static str> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut params: Vec<String> = Vec::new();
     let mut param_indices: HashMap<String, usize> = HashMap::new();
+    let mut has_positional_param = false;
     let mut i = 0;
 
     while i < len {
@@ -120,9 +125,20 @@ fn replace_named_params(sql: &str) -> (String, Vec<String>) {
                 }
                 out.push_str(&sql[start..i]);
             }
-            // Dollar-quoted string ($tag$...$tag$).
+            // Dollar-quoted string ($tag$...$tag$), positional parameter ($1), or `$` inside an identifier.
+            // Per PostgreSQL's lexer, `$` immediately following an identifier character
+            // ([A-Za-z0-9_$] or non-ASCII) is part of the identifier (e.g., `a$b$c`, `col$1`),
+            // never a dollar-quote delimiter or positional placeholder.
             b'$' => {
-                if let Some(tag_end) = parse_dollar_quote_tag(bytes, i) {
+                let prev_is_ident_char = i > 0
+                    && (bytes[i - 1].is_ascii_alphanumeric()
+                        || bytes[i - 1] == b'_'
+                        || bytes[i - 1] == b'$'
+                        || bytes[i - 1] >= 0x80);
+                if prev_is_ident_char {
+                    out.push('$');
+                    i += 1;
+                } else if let Some(tag_end) = parse_dollar_quote_tag(bytes, i) {
                     let tag = &bytes[i..tag_end];
                     let start = i;
                     let mut scan = tag_end;
@@ -142,6 +158,10 @@ fn replace_named_params(sql: &str) -> (String, Vec<String>) {
                         out.push('$');
                         i += 1;
                     }
+                } else if i + 1 < len && bytes[i + 1].is_ascii_digit() {
+                    has_positional_param = true;
+                    out.push('$');
+                    i += 1;
                 } else {
                     out.push('$');
                     i += 1;
@@ -188,7 +208,14 @@ fn replace_named_params(sql: &str) -> (String, Vec<String>) {
         }
     }
 
-    (out, params)
+    if has_positional_param {
+        return Err(
+            "positional placeholders ($1, $2, ...) are not supported in #[sql] and cannot be \
+             mixed with named parameters (:param); use :param placeholders instead",
+        );
+    }
+
+    Ok((out, params))
 }
 
 fn is_unit_type(ty: &Type) -> bool {
@@ -388,23 +415,22 @@ pub(crate) fn handler(
 
     let (action_spec, return_type) = action.extract_and_build_ret_type(output)?;
     let body = &method.block;
-    let body: Vec<proc_macro2::TokenStream> = body
-        .stmts
-        .iter()
-        .map(|stmt| match &stmt {
+    let mut rendered_body: Vec<proc_macro2::TokenStream> = Vec::with_capacity(body.stmts.len());
+    for stmt in &body.stmts {
+        let tokens = match stmt {
             Stmt::Expr(Expr::Lit(expr_lit)) => match &expr_lit.lit {
                 Lit::Str(lit_str) => {
-                    let (sql, matched_fields) = replace_named_params(&lit_str.value());
+                    let (sql, matched_fields) = replace_named_params(&lit_str.value())
+                        .map_err(|msg| (lit_str.span(), msg))?;
                     let query_stmt = action_spec.build_conservator_query(&matched_fields[..], sql);
                     quote!( #query_stmt)
                 }
-                _ => {
-                    quote!( #stmt )
-                }
+                _ => quote!( #stmt ),
             },
             _ => quote!( #stmt ),
-        })
-        .collect();
+        };
+        rendered_body.push(tokens);
+    }
 
     let inputs = if inputs.is_empty() {
         quote! {}
@@ -416,7 +442,7 @@ pub(crate) fn handler(
     let ret = quote! {
         #(#attrs)*
         #vis async fn #ident<E: ::conservator::Executor>(#inputs executor: &E) -> Result<#return_type, ::conservator::Error> {
-            #(#body )*
+            #(#rendered_body )*
         }
     };
     Ok(ret)
@@ -572,12 +598,14 @@ mod test {
         use super::replace_named_params;
 
         let (sql1, params1) =
-            replace_named_params("SELECT * FROM users WHERE name = :user AND id = :user_id");
+            replace_named_params("SELECT * FROM users WHERE name = :user AND id = :user_id")
+                .unwrap();
         assert_eq!(sql1, "SELECT * FROM users WHERE name = $1 AND id = $2");
         assert_eq!(params1, vec!["user", "user_id"]);
 
         let (sql2, params2) =
-            replace_named_params("SELECT * FROM users WHERE id = :user_id AND name = :user");
+            replace_named_params("SELECT * FROM users WHERE id = :user_id AND name = :user")
+                .unwrap();
         assert_eq!(sql2, "SELECT * FROM users WHERE id = $1 AND name = $2");
         assert_eq!(params2, vec!["user_id", "user"]);
     }
@@ -588,7 +616,8 @@ mod test {
 
         let (sql, params) = replace_named_params(
             "SELECT * FROM users WHERE name = :term OR email = :term AND status = :status",
-        );
+        )
+        .unwrap();
         assert_eq!(
             sql,
             "SELECT * FROM users WHERE name = $1 OR email = $1 AND status = $2"
@@ -600,7 +629,7 @@ mod test {
     fn should_handle_param_at_start_and_with_casts() {
         use super::replace_named_params;
 
-        let (sql, params) = replace_named_params(":first_val::text = :second_val::text");
+        let (sql, params) = replace_named_params(":first_val::text = :second_val::text").unwrap();
         assert_eq!(sql, "$1::text = $2::text");
         assert_eq!(params, vec!["first_val", "second_val"]);
     }
@@ -611,20 +640,78 @@ mod test {
 
         let (sql, params) = replace_named_params(
             "SELECT 'https://example.com:8080/:fake', 'it''s :fake', E'esc\\' :fake', \
-             \"col:fake\", $$ :dollar_fake $$, $tag$ :tagged_fake $tag$, arr[1:3] \
-             FROM t -- :line_comment\n \
-             /* :block /* :nested */ :still_block */ \
+             \"col:fake\", $$ :dollar_fake $1 $$, $tag$ :tagged_fake $2 $tag$, arr[1:3] \
+             FROM t -- :line_comment $3\n \
+             /* :block /* :nested $4 */ :still_block */ \
              WHERE id = :real_id",
-        );
+        )
+        .unwrap();
         assert_eq!(
             sql,
             "SELECT 'https://example.com:8080/:fake', 'it''s :fake', E'esc\\' :fake', \
-             \"col:fake\", $$ :dollar_fake $$, $tag$ :tagged_fake $tag$, arr[1:3] \
-             FROM t -- :line_comment\n \
-             /* :block /* :nested */ :still_block */ \
+             \"col:fake\", $$ :dollar_fake $1 $$, $tag$ :tagged_fake $2 $tag$, arr[1:3] \
+             FROM t -- :line_comment $3\n \
+             /* :block /* :nested $4 */ :still_block */ \
              WHERE id = $1"
         );
         assert_eq!(params, vec!["real_id"]);
+    }
+
+    #[test]
+    fn should_handle_ten_or_more_placeholders() {
+        use super::replace_named_params;
+
+        let (sql, params) = replace_named_params(
+            "SELECT :p1, :p2, :p3, :p4, :p5, :p6, :p7, :p8, :p9, :p10, :p11, :p10, :p1",
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            "SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $10, $1"
+        );
+        assert_eq!(
+            params,
+            vec![
+                "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11"
+            ]
+        );
+    }
+
+    #[test]
+    fn should_not_treat_dollar_in_identifier_as_dollar_quote_or_positional_param() {
+        use super::replace_named_params;
+
+        let (sql, params) = replace_named_params(
+            "SELECT a$b$c, :x, d$b$e FROM t WHERE col$1 = :y AND other$2 = :x",
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            "SELECT a$b$c, $1, d$b$e FROM t WHERE col$1 = $2 AND other$2 = $1"
+        );
+        assert_eq!(params, vec!["x", "y"]);
+    }
+
+    #[test]
+    fn should_reject_positional_placeholders_mixed_with_named_params() {
+        use quote::quote;
+
+        let args = quote! { find };
+        let mixed = quote! {
+            pub async fn bad_mixed(id: i32) -> Option<UserEntity> {
+                "SELECT * FROM users WHERE id = $1 AND name = :id"
+            }
+        };
+        let err = handler(args.clone(), mixed).unwrap_err();
+        assert!(err.1.contains("positional placeholders"));
+
+        let standalone = quote! {
+            pub async fn bad_positional() -> Option<UserEntity> {
+                "SELECT * FROM users WHERE id = $1"
+            }
+        };
+        let err2 = handler(args, standalone).unwrap_err();
+        assert!(err2.1.contains("positional placeholders"));
     }
 
     #[test]

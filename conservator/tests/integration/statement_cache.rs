@@ -399,6 +399,11 @@ async fn test_ddl_cached_plan_changed_retries_outside_tx_and_evicts_inside_tx() 
             Error::Postgres(pg_err) => {
                 let db_err = pg_err.as_db_error().expect("expected PostgreSQL DbError");
                 assert_eq!(*db_err.code(), SqlState::FEATURE_NOT_SUPPORTED);
+                assert_eq!(
+                    db_err.routine(),
+                    Some("RevalidateCachedQuery"),
+                    "expected PostgreSQL RevalidateCachedQuery routine for locale-independent 0A000 check"
+                );
                 assert!(
                     db_err
                         .message()
@@ -595,4 +600,97 @@ async fn test_deadpool_client_and_transaction_executor_use_prepare_cached() {
         raw_tx.commit().await.unwrap();
     }
     assert_eq!(raw_client.statement_cache.size(), 2);
+}
+
+#[tokio::test]
+async fn test_lru_eviction_defers_server_close_while_row_holder_alive_then_closes_on_drop() {
+    let pool = setup_test_db(true).await.with_statement_cache_capacity(2);
+    let conn = pool.get().await.unwrap();
+
+    // Execute q1 and hold the returned Row (which retains an Arc clone of q1's Statement)
+    let held_row = conn
+        .query_one("SELECT 101 AS concurrent_holder_q1", &[])
+        .await
+        .unwrap();
+
+    // Execute q2 and q3 (dropping their results) to evict q1 from the capacity-2 LRU cache
+    {
+        let r2 = conn
+            .query_one("SELECT 102 AS concurrent_holder_q2", &[])
+            .await
+            .unwrap();
+        assert_eq!(r2.get::<_, i32>(0), 102);
+    }
+    {
+        let r3 = conn
+            .query_one("SELECT 103 AS concurrent_holder_q3", &[])
+            .await
+            .unwrap();
+        assert_eq!(r3.get::<_, i32>(0), 103);
+    }
+
+    // Client cache evicted q1 down to capacity 2, while PostgreSQL keeps q1 open until
+    // held_row drops (proving eviction does not prematurely close an in-use Statement).
+    assert_eq!(conn.client().statement_cache.size(), 2);
+    assert_eq!(held_row.get::<_, i32>(0), 101);
+    let sqls_while_held = server_prepared_statement_sqls(&conn).await;
+    assert!(
+        sqls_while_held
+            .iter()
+            .any(|s| s.contains("concurrent_holder_q1")),
+        "evicted statement must remain open while a Row still holds its clone: {sqls_while_held:?}"
+    );
+    assert_eq!(sqls_while_held.len(), 3);
+
+    // Dropping the last holder immediately queues Close + Sync, removing q1 on the server
+    drop(held_row);
+    let sqls_after_drop = server_prepared_statement_sqls(&conn).await;
+    assert_eq!(sqls_after_drop.len(), 2);
+    assert!(
+        !sqls_after_drop
+            .iter()
+            .any(|s| s.contains("concurrent_holder_q1")),
+        "evicted statement must be closed on PostgreSQL once the last holder drops: {sqls_after_drop:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_execute_insert_returning_star_0a000_retry_inserts_exactly_once() {
+    let pool = setup_test_db(true).await;
+    let conn = pool.get().await.unwrap();
+    let insert_returning_star = "INSERT INTO items (name) VALUES ($1) RETURNING *";
+
+    // Prime statement cache with INSERT ... RETURNING * (2 columns)
+    let inserted_before = conn
+        .execute(insert_returning_star, &[&"before_ddl"])
+        .await
+        .unwrap();
+    assert_eq!(inserted_before, 1);
+    assert_eq!(conn.client().statement_cache.size(), 1);
+
+    // Run DDL so the cached INSERT ... RETURNING * plan hits SQLSTATE 0A000 at Bind time
+    conn.client()
+        .batch_execute("ALTER TABLE items ADD COLUMN extra TEXT NOT NULL DEFAULT 'v1'")
+        .await
+        .unwrap();
+
+    // Connection::execute evicts stale plan and retries once; Bind failed before Execute on
+    // the first attempt, so the row must be inserted EXACTLY once (no duplicate write).
+    let inserted_after = conn
+        .execute(insert_returning_star, &[&"after_ddl"])
+        .await
+        .unwrap();
+    assert_eq!(inserted_after, 1);
+
+    let count_after: i64 = conn
+        .query_scalar(
+            "SELECT COUNT(*) FROM items WHERE name = $1",
+            &[&"after_ddl"],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        count_after, 1,
+        "0A000 retry on INSERT ... RETURNING * must not duplicate the write"
+    );
 }

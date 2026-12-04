@@ -76,6 +76,7 @@ let private_ca_pool = PooledConnection::from_url(
 
 Notes:
 - `connect_timeout=0` disables the connection timeout (matching `libpq`).
+- `sslrootcert=system` is explicitly rejected with `Error::UrlParse` (omit `sslrootcert` to use bundled `webpki-roots`, pass an explicit PEM file path, or use `from_url_with_tls`). Unsupported `libpq` security/routing parameters (`sslcert`, `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`, `sslnegotiation`, `channel_binding`, `host`) also return `Error::UrlParse` rather than being silently ignored.
 - For client certificates (mTLS) or advanced `rustls` settings, pass a custom connector via `PooledConnection::from_url_with_tls(url, tls)` or `PooledConnection::from_config_with_tls(config, tls)`. When constructing a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider(...)` so applications with multiple crypto providers in their dependency graph do not panic.
 
 #### Prepared Statement Caching
@@ -184,6 +185,8 @@ let next_job = Job::select()
 // .lock(RowLockStrength::KeyShare, RowLockWait::NoWait),
 // .lock_of(RowLockStrength::Update, RowLockWait::SkipLocked, ["jobs", "projects"]),
 // .for_update_of(["jobs", "projects"])
+// Note: try_build(), one(), all(), and optional() validate locking rules (rejecting
+// DISTINCT, GROUP BY, empty OF lists, or nullable sides of outer joins with Error::InvalidQuery).
 ```
 
 #### Custom Return Type with `Selectable`
@@ -442,9 +445,9 @@ impl UserService {
 ```
 
 **Notes:**
-- Use named parameters (`:email`) instead of `$1`; repeated references reuse the same positional placeholder, prefix names like `:user` and `:user_id` do not collide, and PostgreSQL casts (`::type`), string literals, and comments are preserved.
+- Use named parameters (`:email`) instead of positional `$1` placeholders (manual `$N` placeholders are rejected at compile time); repeated references reuse the same positional placeholder, prefix names like `:user` and `:user_id` do not collide, and PostgreSQL casts (`::type`), string literals, comments, numeric array slices (`[1:3]`), and `$` inside identifiers are preserved.
 - `#[sql(execute)]` supports both `-> u64` (returns affected row count) and `-> ()`.
-- `#[sql(scalar)]` returns a single scalar value (`-> T` or `-> Option<T>`, where `Option<T>` maps both zero rows and SQL `NULL` to `None`).
+- `#[sql(scalar)]` returns a single scalar value (`-> T` or `-> Option<T>`, where `Option<T>` maps zero rows and SQL `NULL` to `None`, `-> T` returns `Error::RowNotFound` on zero rows, and both return `Error::TooManyRows` if multiple rows match).
 - `#[derive(TextEnum)]` implements `SqlType`, `tokio_postgres::types::ToSql`, and `FromSql`, so derived enums can be passed directly as parameters to `#[sql]` functions and `Executor` queries.
 
 ## Native Migration System

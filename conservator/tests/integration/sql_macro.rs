@@ -182,6 +182,11 @@ pub async fn find_any_user_name() -> Option<String> {
     "SELECT name FROM users"
 }
 
+#[sql(scalar)]
+pub async fn fetch_any_user_name() -> String {
+    "SELECT name FROM users"
+}
+
 // Test prefix parameter names (:user and :user_id)
 #[sql(find)]
 pub async fn find_by_user_and_user_id(user: &str, user_id: i32) -> Option<User> {
@@ -500,11 +505,14 @@ async fn test_scalar_action_required_and_optional() {
     let pool = setup_test_db().await;
     let client = pool.get().await.unwrap();
 
-    // Empty table: COUNT(*) is 0, MAX(name) is SQL NULL -> None
+    // Empty table: COUNT(*) is 0, MAX(name) is SQL NULL -> None, required -> Error::RowNotFound
     assert_eq!(count_users_by_active(true, &client).await.unwrap(), 0);
     assert_eq!(max_user_name(&client).await.unwrap(), None);
     assert_eq!(find_user_name(1, &client).await.unwrap(), None);
-    assert!(fetch_user_name(1, &client).await.is_err());
+    assert!(matches!(
+        fetch_user_name(1, &client).await.unwrap_err(),
+        Error::RowNotFound
+    ));
 
     client
         .execute(
@@ -524,7 +532,7 @@ async fn test_scalar_action_required_and_optional() {
         Some("Mia".to_string())
     );
 
-    // More than one row with Option<T> returns Error::TooManyRows
+    // More than one row returns Error::TooManyRows(2) consistently for BOTH -> T and -> Option<T>
     client
         .execute(
             "INSERT INTO users (name, email, active) VALUES ('Noah', 'noah@example.com', true)",
@@ -533,8 +541,11 @@ async fn test_scalar_action_required_and_optional() {
         .await
         .unwrap();
 
-    let err = find_any_user_name(&client).await.unwrap_err();
-    assert!(matches!(err, Error::TooManyRows(2)));
+    let err_opt = find_any_user_name(&client).await.unwrap_err();
+    assert!(matches!(err_opt, Error::TooManyRows(2)));
+
+    let err_req = fetch_any_user_name(&client).await.unwrap_err();
+    assert!(matches!(err_req, Error::TooManyRows(2)));
 }
 
 #[tokio::test]

@@ -8,7 +8,8 @@ use deadpool_postgres::{Config, Pool, Runtime};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 use tokio_postgres::{NoTls, Row, Socket, types::FromSql, types::ToSql};
@@ -352,14 +353,31 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
                 if value.is_empty() {
                     return Err(Error::UrlParse("sslrootcert must not be empty".to_string()));
                 }
+                if value.eq_ignore_ascii_case("system") {
+                    return Err(Error::UrlParse(
+                        "sslrootcert=system is not supported (conservator uses bundled \
+                         webpki-roots when sslrootcert is omitted); omit sslrootcert to use \
+                         webpki-roots, pass an explicit PEM file path, or configure a custom \
+                         TLS connector via `from_url_with_tls`"
+                            .to_string(),
+                    ));
+                }
                 ssl_root_cert = Some(PathBuf::from(value.as_ref()));
             }
-            "sslcert" | "sslkey" | "sslpassword" => {
+            "sslcert" | "sslkey" | "sslpassword" | "sslcrl" | "sslcrldir" | "sslnegotiation"
+            | "channel_binding" => {
                 return Err(Error::UrlParse(format!(
                     "query parameter '{}' is not supported by from_url; pass a custom TLS \
                      connector via `from_url_with_tls` or `from_config_with_tls`",
                     key
                 )));
+            }
+            "host" => {
+                return Err(Error::UrlParse(
+                    "query parameter 'host' (Unix sockets / multi-host) is not supported by \
+                     from_url; use `from_config` or `from_config_with_tls` instead"
+                        .to_string(),
+                ));
             }
             "application_name" => {
                 if !value.is_empty() {
@@ -414,41 +432,66 @@ pub(crate) fn quote_pg_ident(ident: &str) -> Result<String, Error> {
     Ok(format!("\"{}\"", ident.replace('"', "\"\"")))
 }
 
+/// Locale-independent predicate matching PostgreSQL's
+/// `"cached plan must not change result type"` error (SQLSTATE `0A000`, emitted by
+/// `RevalidateCachedQuery` in PostgreSQL's `plancache.c`).
+///
+/// Checking `DbError::routine()` works even when the server configures localized
+/// `lc_messages`; English message matching is only used as a fallback if a proxy
+/// strips the `R` (routine) field from the wire error.
+fn matches_cached_plan_changed(
+    code: &tokio_postgres::error::SqlState,
+    routine: Option<&str>,
+    message: &str,
+) -> bool {
+    if *code != tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED {
+        return false;
+    }
+    match routine {
+        Some("RevalidateCachedQuery") => true,
+        None => message.contains("cached plan must not change result type"),
+        Some(_) => false,
+    }
+}
+
 /// Returns `true` when PostgreSQL rejects execution of a cached prepared statement because
-/// underlying DDL changed its result row type (SQLSTATE `0A000`:
-/// `"cached plan must not change result type"`).
+/// underlying DDL changed its result row type (SQLSTATE `0A000`, `RevalidateCachedQuery`).
 fn is_cached_plan_changed_error(err: &tokio_postgres::Error) -> bool {
     let Some(db_err) = err.as_db_error() else {
         return false;
     };
-    *db_err.code() == tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED
-        && db_err
-            .message()
-            .contains("cached plan must not change result type")
+    matches_cached_plan_changed(db_err.code(), db_err.routine(), db_err.message())
 }
 
 #[derive(Debug, Default)]
 struct LruKeySet {
     tick: u64,
-    key_to_tick: HashMap<String, u64>,
-    tick_to_key: BTreeMap<u64, String>,
+    key_to_tick: HashMap<Arc<str>, u64>,
+    tick_to_key: BTreeMap<u64, Arc<str>>,
 }
 
 impl LruKeySet {
+    /// Mark `query` as most-recently-used.
+    ///
+    /// On a cache hit, moves the existing `Arc<str>` key to the new tick with zero heap
+    /// allocation; allocates once only when inserting a new SQL string.
     fn touch(&mut self, query: &str) {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
         if let Some(old_tick) = self.key_to_tick.get_mut(query) {
-            self.tick_to_key.remove(old_tick);
+            let prev_tick = *old_tick;
             *old_tick = tick;
-            self.tick_to_key.insert(tick, query.to_string());
+            if let Some(existing_key) = self.tick_to_key.remove(&prev_tick) {
+                self.tick_to_key.insert(tick, existing_key);
+            }
         } else {
-            self.key_to_tick.insert(query.to_string(), tick);
-            self.tick_to_key.insert(tick, query.to_string());
+            let key: Arc<str> = Arc::from(query);
+            self.key_to_tick.insert(Arc::clone(&key), tick);
+            self.tick_to_key.insert(tick, key);
         }
     }
 
-    fn evict_to_capacity(&mut self, max_capacity: usize) -> Vec<String> {
+    fn evict_to_capacity(&mut self, max_capacity: usize) -> Vec<Arc<str>> {
         let mut evicted = Vec::new();
         while self.key_to_tick.len() > max_capacity {
             if let Some((_, oldest_key)) = self.tick_to_key.pop_first() {
@@ -472,36 +515,44 @@ impl LruKeySet {
         self.tick_to_key.clear();
     }
 
+    fn is_empty(&self) -> bool {
+        self.key_to_tick.is_empty()
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.key_to_tick.len()
     }
 }
 
-struct PerConnectionLru {
-    cache: Weak<deadpool_postgres::StatementCache>,
-    keys: LruKeySet,
+/// Per-connection LRU state with its own `Mutex` so concurrent queries on different
+/// pooled connections never contend on a pool-wide lock.
+struct ConnectionLru<T = deadpool_postgres::StatementCache> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    id: u64,
+    cache: Weak<T>,
+    keys: Mutex<LruKeySet>,
 }
 
-#[derive(Default)]
-struct StatementCacheLruRegistry {
-    entries: Mutex<HashMap<usize, PerConnectionLru>>,
-}
-
-impl StatementCacheLruRegistry {
-    fn new() -> Self {
-        Self::default()
+impl<T> ConnectionLru<T> {
+    fn clear_keys(&self) {
+        let mut keys = self
+            .keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        keys.clear();
     }
+}
 
+impl ConnectionLru<deadpool_postgres::StatementCache> {
     fn sync_if_cache_empty(&self, cache: &Arc<deadpool_postgres::StatementCache>) {
         if cache.size() == 0 {
-            let id = Arc::as_ptr(cache) as usize;
-            let mut entries = self
-                .entries
+            let mut keys = self
+                .keys
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(entry) = entries.get_mut(&id) {
-                entry.keys.clear();
+            if !keys.is_empty() {
+                keys.clear();
             }
         }
     }
@@ -512,50 +563,111 @@ impl StatementCacheLruRegistry {
         query: &str,
         max_capacity: usize,
     ) {
-        let id = Arc::as_ptr(cache) as usize;
         let evicted = {
-            let mut entries = self
-                .entries
+            let mut keys = self
+                .keys
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !entries.contains_key(&id) {
-                entries.retain(|_, entry| entry.cache.strong_count() > 0);
-            }
-            let entry = entries.entry(id).or_insert_with(|| PerConnectionLru {
-                cache: Arc::downgrade(cache),
-                keys: LruKeySet::default(),
-            });
-            entry.keys.touch(query);
-            entry.keys.evict_to_capacity(max_capacity)
+            keys.touch(query);
+            keys.evict_to_capacity(max_capacity)
         };
 
-        // Drop removed `Statement` handles outside the lock so `tokio-postgres` immediately
-        // queues protocol-level `Close + Sync` messages to free server-side statements.
+        // Drop removed `Statement` handles outside the per-connection lock so `tokio-postgres`
+        // immediately queues protocol-level `Close + Sync` messages to free server-side statements.
         for old_query in evicted {
             drop(cache.remove(&old_query, &[]));
         }
     }
 
     fn remove(&self, cache: &Arc<deadpool_postgres::StatementCache>, query: &str) {
-        let id = Arc::as_ptr(cache) as usize;
         {
-            let mut entries = self
-                .entries
+            let mut keys = self
+                .keys
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(entry) = entries.get_mut(&id) {
-                entry.keys.remove(query);
-            }
+            keys.remove(query);
         }
         drop(cache.remove(query, &[]));
     }
+}
+
+/// Pool-level registry assigning each physical connection a unique monotonic ID and its
+/// own [`ConnectionLru`] instance.
+///
+/// Keying by monotonic ID (never by pointer address) and verifying live identity via
+/// `Weak::upgrade()` + `Arc::ptr_eq` guarantees freed-address reuse cannot alias a new
+/// connection onto a dead connection's LRU state. Queries execute solely against the
+/// checked-out connection's per-connection `Mutex` without touching this registry.
+struct StatementCacheLruRegistry<T = deadpool_postgres::StatementCache> {
+    next_id: AtomicU64,
+    connections: RwLock<HashMap<u64, Arc<ConnectionLru<T>>>>,
+}
+
+impl<T> Default for StatementCacheLruRegistry<T> {
+    fn default() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            connections: RwLock::new(HashMap::new()),
+        }
+    }
+}
+
+impl<T> StatementCacheLruRegistry<T> {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn get_or_register(&self, cache: &Arc<T>) -> Arc<ConnectionLru<T>> {
+        {
+            let connections = self
+                .connections
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for entry in connections.values() {
+                if entry
+                    .cache
+                    .upgrade()
+                    .is_some_and(|live| Arc::ptr_eq(&live, cache))
+                {
+                    return Arc::clone(entry);
+                }
+            }
+        }
+
+        let mut connections = self
+            .connections
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        connections.retain(|_, entry| entry.cache.strong_count() > 0);
+        for entry in connections.values() {
+            if entry
+                .cache
+                .upgrade()
+                .is_some_and(|live| Arc::ptr_eq(&live, cache))
+            {
+                return Arc::clone(entry);
+            }
+        }
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let entry = Arc::new(ConnectionLru {
+            id,
+            cache: Arc::downgrade(cache),
+            keys: Mutex::new(LruKeySet::default()),
+        });
+        connections.insert(id, Arc::clone(&entry));
+        entry
+    }
 
     fn clear(&self) {
-        let mut entries = self
-            .entries
-            .lock()
+        let mut connections = self
+            .connections
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.clear();
+        connections.retain(|_, entry| entry.cache.strong_count() > 0);
+        for entry in connections.values() {
+            entry.clear_keys();
+        }
     }
 }
 
@@ -592,9 +704,15 @@ impl PooledConnection {
     /// Supports query parameters:
     /// - `sslmode`: `disable`, `prefer`, `require`, `verify-ca`, or `verify-full`
     /// - `sslrootcert`: path to a PEM CA certificate bundle (used by `verify-ca`, `verify-full`,
-    ///   and `require`; when omitted, bundled `webpki-roots` are used for `verify-ca` / `verify-full`)
+    ///   and `require`; when omitted, bundled `webpki-roots` are used for `verify-ca` / `verify-full`;
+    ///   the `libpq` special value `sslrootcert=system` is explicitly rejected with [`Error::UrlParse`])
     /// - `application_name`: PostgreSQL session application name
     /// - `connect_timeout`: connection timeout in seconds (`0` disables timeout, matching `libpq`)
+    ///
+    /// Unsupported `libpq` security/routing parameters (`sslcert`, `sslkey`, `sslpassword`,
+    /// `sslcrl`, `sslcrldir`, `sslnegotiation`, `channel_binding`, `host`) return
+    /// [`Error::UrlParse`] instead of being silently ignored; other unrecognized parameters are
+    /// ignored.
     ///
     /// # TLS behavior (compared with `libpq`)
     ///
@@ -705,12 +823,19 @@ impl PooledConnection {
     /// # }
     /// ```
     pub fn from_config(config: Config) -> Result<Self, Error> {
-        let ssl_mode = config.ssl_mode.map(|mode| match mode {
-            deadpool_postgres::SslMode::Disable => SslMode::Disable,
-            deadpool_postgres::SslMode::Prefer => SslMode::Prefer,
-            deadpool_postgres::SslMode::Require => SslMode::Require,
-            _ => SslMode::Require,
-        });
+        let ssl_mode = match config.ssl_mode {
+            None => None,
+            Some(deadpool_postgres::SslMode::Disable) => Some(SslMode::Disable),
+            Some(deadpool_postgres::SslMode::Prefer) => Some(SslMode::Prefer),
+            Some(deadpool_postgres::SslMode::Require) => Some(SslMode::Require),
+            Some(other) => {
+                return Err(Error::Tls(format!(
+                    "unsupported deadpool_postgres::SslMode variant {:?}; \
+                     use `from_url` or `from_config_with_tls` instead",
+                    other
+                )));
+            }
+        };
         Self::create_pool_for_ssl_mode(config, ssl_mode, None)
     }
 
@@ -760,10 +885,14 @@ impl PooledConnection {
     ///
     /// **Automatic recovery after DDL (`0A000`):**
     /// - When caching is enabled and a query executed on [`Connection`] / [`PooledConnection`]
-    ///   fails with PostgreSQL SQLSTATE `0A000` (`cached plan must not change result type`),
+    ///   fails with PostgreSQL SQLSTATE `0A000` from `RevalidateCachedQuery`
+    ///   (`cached plan must not change result type`, matched independently of `lc_messages`),
     ///   `conservator` automatically evicts that stale statement and retries the query once.
-    /// - Inside a [`Transaction`], `conservator` evicts the stale statement and returns the
-    ///   error without retrying (because PostgreSQL has already aborted the transaction).
+    /// - Inside a [`Transaction`] (started via [`Connection::begin`]), `conservator` evicts
+    ///   the stale statement and returns the error without retrying (because PostgreSQL has
+    ///   already aborted the transaction). Prefer [`Connection::begin`] over manual raw-SQL
+    ///   `BEGIN` on [`Connection`] so transaction errors are never retried inside an aborted
+    ///   transaction.
     ///
     /// Note: Because [`PooledConnection`] implements [`Clone`], changing this setting affects
     /// only this handle (and connections subsequently checked out from it), not other clones.
@@ -928,11 +1057,14 @@ impl PooledConnection {
     /// ```
     pub async fn get(&self) -> Result<Connection, Error> {
         let client = self.pool.get().await?;
+        let conn_lru = self
+            .statement_cache_lru
+            .get_or_register(&client.statement_cache);
         Ok(Connection {
             client,
             statement_cache_enabled: self.statement_cache_enabled,
             statement_cache_capacity: self.statement_cache_capacity,
-            statement_cache_lru: Arc::clone(&self.statement_cache_lru),
+            conn_lru,
         })
     }
 }
@@ -947,6 +1079,12 @@ impl AsRef<Pool> for PooledConnection {
     }
 }
 
+/// Wrap an existing `deadpool_postgres::Pool` in a [`PooledConnection`].
+///
+/// Note: Each `PooledConnection::from(pool)` call creates an independent per-handle LRU
+/// tracking registry. To share a single LRU tracker across handles pointing to the same
+/// pool, clone an existing [`PooledConnection`] (`PooledConnection::clone()`) instead of
+/// calling `PooledConnection::from(pool.clone())` repeatedly.
 impl From<Pool> for PooledConnection {
     fn from(pool: Pool) -> Self {
         Self {
@@ -965,7 +1103,7 @@ pub struct Connection {
     client: deadpool_postgres::Client,
     statement_cache_enabled: bool,
     statement_cache_capacity: usize,
-    statement_cache_lru: Arc<StatementCacheLruRegistry>,
+    conn_lru: Arc<ConnectionLru>,
 }
 
 impl fmt::Debug for Connection {
@@ -1001,7 +1139,7 @@ impl Connection {
             inner: tx,
             statement_cache_enabled: self.statement_cache_enabled,
             statement_cache_capacity: self.statement_cache_capacity,
-            statement_cache_lru: Arc::clone(&self.statement_cache_lru),
+            conn_lru: Arc::clone(&self.conn_lru),
         })
     }
 
@@ -1047,10 +1185,10 @@ impl Connection {
     }
 
     async fn prepare_cached_lru(&self, query: &str) -> Result<tokio_postgres::Statement, Error> {
-        self.statement_cache_lru
+        self.conn_lru
             .sync_if_cache_empty(&self.client.statement_cache);
         let stmt = self.client.prepare_cached(query).await?;
-        self.statement_cache_lru.record_and_evict(
+        self.conn_lru.record_and_evict(
             &self.client.statement_cache,
             query,
             self.statement_cache_capacity,
@@ -1059,8 +1197,7 @@ impl Connection {
     }
 
     fn evict_cached_statement(&self, query: &str) {
-        self.statement_cache_lru
-            .remove(&self.client.statement_cache, query);
+        self.conn_lru.remove(&self.client.statement_cache, query);
     }
 
     /// 获取底层 client 引用
@@ -1087,7 +1224,7 @@ pub struct Transaction<'a> {
     inner: deadpool_postgres::Transaction<'a>,
     statement_cache_enabled: bool,
     statement_cache_capacity: usize,
-    statement_cache_lru: Arc<StatementCacheLruRegistry>,
+    conn_lru: Arc<ConnectionLru>,
 }
 
 impl fmt::Debug for Transaction<'_> {
@@ -1112,10 +1249,10 @@ impl<'a> Transaction<'a> {
     }
 
     async fn prepare_cached_lru(&self, query: &str) -> Result<tokio_postgres::Statement, Error> {
-        self.statement_cache_lru
+        self.conn_lru
             .sync_if_cache_empty(&self.inner.statement_cache);
         let stmt = self.inner.prepare_cached(query).await?;
-        self.statement_cache_lru.record_and_evict(
+        self.conn_lru.record_and_evict(
             &self.inner.statement_cache,
             query,
             self.statement_cache_capacity,
@@ -1124,8 +1261,7 @@ impl<'a> Transaction<'a> {
     }
 
     fn evict_cached_statement(&self, query: &str) {
-        self.statement_cache_lru
-            .remove(&self.inner.statement_cache, query);
+        self.conn_lru.remove(&self.inner.statement_cache, query);
     }
 
     /// 提交事务
@@ -1167,7 +1303,7 @@ impl<'a> Transaction<'a> {
             inner: sp,
             statement_cache_enabled: self.statement_cache_enabled,
             statement_cache_capacity: self.statement_cache_capacity,
-            statement_cache_lru: Arc::clone(&self.statement_cache_lru),
+            conn_lru: Arc::clone(&self.conn_lru),
         })
     }
 
@@ -1215,7 +1351,7 @@ impl<'a> Transaction<'a> {
             inner: sp,
             statement_cache_enabled: self.statement_cache_enabled,
             statement_cache_capacity: self.statement_cache_capacity,
-            statement_cache_lru: Arc::clone(&self.statement_cache_lru),
+            conn_lru: Arc::clone(&self.conn_lru),
         })
     }
 
@@ -1321,7 +1457,10 @@ impl Executor for Connection {
     where
         T: for<'r> FromSql<'r>,
     {
-        let row = self.query_one(query, params).await?;
+        let row = self
+            .query_opt(query, params)
+            .await?
+            .ok_or(Error::RowNotFound)?;
         row.try_get(0).map_err(Error::from)
     }
 
@@ -1425,7 +1564,10 @@ impl<'a> Executor for Transaction<'a> {
     where
         T: for<'r> FromSql<'r>,
     {
-        let row = self.query_one(query, params).await?;
+        let row = self
+            .query_opt(query, params)
+            .await?
+            .ok_or(Error::RowNotFound)?;
         row.try_get(0).map_err(Error::from)
     }
 
@@ -1634,10 +1776,29 @@ mod tests {
         .expect_err("expected UrlParse error for empty sslrootcert");
         assert!(matches!(empty_root, Error::UrlParse(_)));
 
-        for param in ["sslcert=/tmp/c.pem", "sslkey=/tmp/k.pem", "sslpassword=pw"] {
+        for sys_val in ["system", "SYSTEM"] {
+            let sys_url = format!(
+                "postgres://alice:secret@localhost:5432/app_db?sslmode=verify-full&sslrootcert={sys_val}"
+            );
+            let sys_err = parse_url_to_config(&sys_url)
+                .expect_err("sslrootcert=system must return explicit UrlParse error");
+            assert!(matches!(sys_err, Error::UrlParse(_)));
+            assert!(sys_err.to_string().contains("sslrootcert=system"));
+        }
+
+        for param in [
+            "sslcert=/tmp/c.pem",
+            "sslkey=/tmp/k.pem",
+            "sslpassword=pw",
+            "sslcrl=/tmp/crl.pem",
+            "sslcrldir=/tmp/crls",
+            "sslnegotiation=direct",
+            "channel_binding=require",
+            "host=/var/run/postgresql",
+        ] {
             let url = format!("postgres://alice:secret@localhost:5432/app_db?{param}");
             let unsupported = parse_url_to_config(&url)
-                .expect_err("expected UrlParse error for unsupported client-cert URL parameter");
+                .expect_err("expected UrlParse error for unsupported libpq URL parameter");
             assert!(matches!(unsupported, Error::UrlParse(_)));
         }
     }
@@ -1760,19 +1921,26 @@ mod tests {
         lru.touch("q1");
         lru.touch("q2");
         lru.touch("q3");
-        assert_eq!(lru.evict_to_capacity(3), Vec::<String>::new());
+        assert!(lru.evict_to_capacity(3).is_empty());
 
-        // Touch q1 so q2 becomes the least-recently-used entry
+        // Touch q1 so q2 becomes the least-recently-used entry (reuses existing Arc<str>)
         lru.touch("q1");
         lru.touch("q4");
-        assert_eq!(lru.evict_to_capacity(3), vec!["q2".to_string()]);
+        let evicted: Vec<String> = lru
+            .evict_to_capacity(3)
+            .into_iter()
+            .map(|k| k.to_string())
+            .collect();
+        assert_eq!(evicted, vec!["q2".to_string()]);
         assert_eq!(lru.len(), 3);
 
         // Shrinking capacity evicts remaining oldest entries in LRU order (q3, then q1)
-        assert_eq!(
-            lru.evict_to_capacity(1),
-            vec!["q3".to_string(), "q1".to_string()]
-        );
+        let shrunk: Vec<String> = lru
+            .evict_to_capacity(1)
+            .into_iter()
+            .map(|k| k.to_string())
+            .collect();
+        assert_eq!(shrunk, vec!["q3".to_string(), "q1".to_string()]);
         assert_eq!(lru.len(), 1);
 
         // Explicit remove and clear
@@ -1782,5 +1950,90 @@ mod tests {
         lru.touch("q5");
         lru.clear();
         assert_eq!(lru.len(), 0);
+    }
+
+    #[test]
+    fn test_cached_plan_changed_detection_is_locale_independent() {
+        use tokio_postgres::error::SqlState;
+
+        // Matches RevalidateCachedQuery regardless of localized lc_messages text
+        assert!(matches_cached_plan_changed(
+            &SqlState::FEATURE_NOT_SUPPORTED,
+            Some("RevalidateCachedQuery"),
+            "缓存的计划不能更改结果类型",
+        ));
+        assert!(matches_cached_plan_changed(
+            &SqlState::FEATURE_NOT_SUPPORTED,
+            Some("RevalidateCachedQuery"),
+            "zwischengespeicherter Plan darf Ergebnistyp nicht ändern",
+        ));
+
+        // Rejects other 0A000 routines (e.g. FOR UPDATE + DISTINCT)
+        assert!(!matches_cached_plan_changed(
+            &SqlState::FEATURE_NOT_SUPPORTED,
+            Some("transformLockingClause"),
+            "FOR UPDATE is not allowed with DISTINCT clause",
+        ));
+
+        // Falls back to English message only when routine is absent (e.g. stripped by a proxy)
+        assert!(matches_cached_plan_changed(
+            &SqlState::FEATURE_NOT_SUPPORTED,
+            None,
+            "cached plan must not change result type",
+        ));
+        assert!(!matches_cached_plan_changed(
+            &SqlState::FEATURE_NOT_SUPPORTED,
+            None,
+            "some other unsupported feature",
+        ));
+
+        // Never matches non-0A000 SQLSTATEs
+        assert!(!matches_cached_plan_changed(
+            &SqlState::IN_FAILED_SQL_TRANSACTION,
+            Some("RevalidateCachedQuery"),
+            "cached plan must not change result type",
+        ));
+    }
+
+    #[test]
+    fn test_lru_registry_assigns_unique_monotonic_ids_and_prevents_address_reuse_aliasing() {
+        let registry: StatementCacheLruRegistry<usize> = StatementCacheLruRegistry::new();
+
+        let conn_a = Arc::new(1usize);
+        let lru_a1 = registry.get_or_register(&conn_a);
+        let lru_a2 = registry.get_or_register(&conn_a);
+        assert_eq!(lru_a1.id, lru_a2.id);
+        assert!(Arc::ptr_eq(&lru_a1, &lru_a2));
+
+        // Populate state on conn_a, then drop conn_a so its heap address may be reused
+        {
+            let mut keys = lru_a1.keys.lock().unwrap();
+            keys.touch("SELECT 1");
+            assert_eq!(keys.len(), 1);
+        }
+        let id_a = lru_a1.id;
+        drop(conn_a);
+        drop(lru_a1);
+        drop(lru_a2);
+
+        // New connections always get strictly increasing unique IDs and clean LRU state
+        let mut last_id = id_a;
+        for i in 2..=10usize {
+            let conn_new = Arc::new(i);
+            let lru_new = registry.get_or_register(&conn_new);
+            assert!(
+                lru_new.id > last_id,
+                "expected monotonic ID > {last_id}, got {}",
+                lru_new.id
+            );
+            last_id = lru_new.id;
+            assert!(lru_new.keys.lock().unwrap().is_empty());
+
+            // Registry clear empties keys even on an already checked-out ConnectionLru handle
+            lru_new.keys.lock().unwrap().touch("SELECT 2");
+            assert_eq!(lru_new.keys.lock().unwrap().len(), 1);
+            registry.clear();
+            assert!(lru_new.keys.lock().unwrap().is_empty());
+        }
     }
 }
