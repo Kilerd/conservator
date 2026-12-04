@@ -1010,6 +1010,12 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     /// list was supplied, `build()` falls back to `OF <primary_table>` so row locking is never
     /// silently dropped (whereas [`Self::try_build`], [`Self::one`], [`Self::all`], and
     /// [`Self::optional`] return [`crate::Error::InvalidQuery`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if any [`Expression::raw`] filter or join predicate is invalid (for example
+    /// placeholder mismatch, comments, or unbalanced parentheses). Use [`Self::try_build`] to
+    /// receive [`crate::Error::InvalidQuery`] instead of panicking.
     pub fn build(self) -> SqlResult {
         let limit = self.limit.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
         let offset = self.offset.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
@@ -1094,7 +1100,10 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     /// Execute a short-circuiting `SELECT EXISTS (SELECT 1 ...)` query returning `true`
     /// if at least one row matches the current filters.
     ///
-    /// Ignores `ORDER BY`, `LIMIT`, `OFFSET`, and row-locking clauses.
+    /// Ignores `ORDER BY`, `LIMIT`, `OFFSET`, and row-locking clauses. To check whether a
+    /// "next page" exists, do **not** call `.offset(n).exists(&pool)` (which ignores `OFFSET`);
+    /// instead fetch `page_size + 1` rows (`.limit(page_size + 1).all(&pool)`) or probe with
+    /// `.limit(1).offset(n).all(&pool)` and check `!rows.is_empty()`.
     pub async fn exists<E: Executor>(self, executor: &E) -> Result<bool, crate::Error> {
         let sql_result = self.try_build_exists()?;
         let prepared = super::PreparedParams::new(sql_result.values)?;
@@ -1717,5 +1726,13 @@ mod tests {
                 .try_build_exists(),
             Err(crate::Error::InvalidQuery(_))
         ));
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid raw SQL template")]
+    fn test_select_build_panics_on_invalid_raw_template() {
+        let _ = SelectBuilder::<TestUser>::new()
+            .filter(Expression::raw("\"id\" = {}", vec![]))
+            .build();
     }
 }

@@ -83,6 +83,23 @@ pub trait Executor: Send + Sync {
     ) -> Result<Option<Row>, Error>;
 }
 
+/// Marker trait for [`Executor`] types running inside an explicit PostgreSQL transaction
+/// (or savepoint).
+///
+/// Implemented only for [`crate::Transaction`], `deadpool_postgres::Transaction`,
+/// `tokio_postgres::Transaction`, and shared references to them — never for non-transactional
+/// pools or connections ([`crate::PooledConnection`], [`crate::Connection`],
+/// `deadpool_postgres::Client`, `tokio_postgres::Client`).
+///
+/// Mutating queries that assert at most one affected row (such as
+/// [`crate::UpdateBuilder::returning_optional`] and [`crate::DeleteBuilder::returning_optional`])
+/// require `TransactionalExecutor` so that an unexpected [`Error::TooManyRows`] leaves the
+/// caller inside a transaction that can be rolled back instead of silently committing
+/// multi-row changes under autocommit. Outside a transaction, use `returning_all`.
+pub trait TransactionalExecutor: Executor {}
+
+impl<T: TransactionalExecutor + ?Sized> TransactionalExecutor for &T {}
+
 /// Helper function to handle optional query result
 ///
 /// Returns:
@@ -220,6 +237,8 @@ impl<'a> Executor for deadpool_postgres::Transaction<'a> {
     }
 }
 
+impl<'a> TransactionalExecutor for deadpool_postgres::Transaction<'a> {}
+
 /// 为 `tokio_postgres::Transaction` 实现 `Executor` trait
 #[async_trait]
 impl<'a> Executor for tokio_postgres::Transaction<'a> {
@@ -271,6 +290,8 @@ impl<'a> Executor for tokio_postgres::Transaction<'a> {
         handle_query_opt(self as &tokio_postgres::Transaction, query, params, rows).await
     }
 }
+
+impl<'a> TransactionalExecutor for tokio_postgres::Transaction<'a> {}
 
 /// 为 `deadpool_postgres::Client` 实现 `Executor` trait
 ///

@@ -1,0 +1,17 @@
+error[E0308]: mismatched types
+ --> tests/fail/raw_expression_dynamic_string.rs:5:33
+  |
+5 |     let _expr = Expression::raw(dynamic_sql, vec![]);
+  |                 --------------- ^^^^^^^^^^^ expected `&str`, found `String`
+  |                 |
+  |                 arguments to this function are incorrect
+  |
+note: associated function defined here
+ --> src/expression.rs
+  |
+  |     pub fn raw(sql: &'static str, values: Vec<Value>) -> Self {
+  |            ^^^
+help: consider borrowing here
+  |
+5 |     let _expr = Expression::raw(&dynamic_sql, vec![]);
+  |                                 +

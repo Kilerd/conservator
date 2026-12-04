@@ -26,7 +26,7 @@ pub use conn::{
     Connection, DEFAULT_STATEMENT_CACHE_CAPACITY, PooledConnection, SslMode, Transaction,
 };
 pub use error::Error;
-pub use executor::Executor;
+pub use executor::{Executor, TransactionalExecutor};
 pub use expression::{Expression, FieldInfo, Operator, SqlResult, Tuple2, Tuple3, tuple2, tuple3};
 pub use field::{Field, escape_like_pattern};
 #[cfg(feature = "tls-rustls")]

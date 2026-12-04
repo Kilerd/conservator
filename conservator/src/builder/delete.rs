@@ -1,4 +1,4 @@
-use crate::{Domain, Error, Executor, Expression, Selectable, SqlResult};
+use crate::{Domain, Error, Executor, Expression, Selectable, SqlResult, TransactionalExecutor};
 use std::marker::PhantomData;
 
 fn returning_columns<T: Domain>() -> String {
@@ -69,6 +69,12 @@ impl<T: Domain> DeleteBuilder<T, true> {
         self.try_build_inner(None)
     }
 
+    /// Build the `DELETE` SQL statement.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `WHERE` filter contains an invalid [`Expression::raw`] template. Use
+    /// [`Self::try_build`] to receive [`Error::InvalidQuery`] instead of panicking.
     pub fn build(self) -> SqlResult {
         let mut sql = String::new();
         sql.push_str("DELETE FROM ");
@@ -94,14 +100,19 @@ impl<T: Domain> DeleteBuilder<T, true> {
         executor.execute(&sql_result.sql, &param_refs).await
     }
 
-    /// Execute `DELETE ... RETURNING` expecting at most one deleted row.
+    /// Execute `DELETE ... RETURNING` inside a transaction, expecting at most one deleted row.
     ///
     /// Returns `Ok(None)` when no row matched the `WHERE` filter, `Ok(Some(entity))` when one
     /// row was deleted, or `Err(Error::TooManyRows(n))` if more than one row was deleted.
-    /// Note: if multiple rows match outside an explicit [`crate::Transaction`], PostgreSQL
-    /// still commits the `DELETE` before `TooManyRows` is returned; use a transaction (or
-    /// filter on a unique/primary key) when atomicity on unexpected multi-row deletes matters.
-    pub async fn returning_optional<E: Executor>(self, executor: &E) -> Result<Option<T>, Error>
+    ///
+    /// Requires a [`TransactionalExecutor`] (such as [`crate::Transaction`] or a savepoint) so
+    /// that an unexpected [`Error::TooManyRows`] can be rolled back atomically instead of
+    /// silently committing multi-row deletes under autocommit. Outside a transaction, use
+    /// [`Self::returning_all`] (or start a transaction via `conn.begin().await?`).
+    pub async fn returning_optional<E: TransactionalExecutor>(
+        self,
+        executor: &E,
+    ) -> Result<Option<T>, Error>
     where
         T: Selectable,
     {
@@ -178,5 +189,13 @@ mod tests {
             .filter(Expression::raw("\"active\" = {}", vec![]))
             .try_build();
         assert!(matches!(invalid, Err(Error::InvalidQuery(_))));
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid raw SQL template")]
+    fn test_delete_build_panics_on_invalid_raw_template() {
+        let _ = DeleteBuilder::<TestUser>::new()
+            .filter(Expression::raw("\"active\" = {}", vec![]))
+            .build();
     }
 }

@@ -269,7 +269,7 @@ fn quote_column_list(cols: &[String]) -> Result<String, Error> {
 enum InsertSlot {
     Value(Value),
     Raw {
-        expr_sql: String,
+        expr_sql: &'static str,
         values: Vec<Value>,
     },
 }
@@ -316,7 +316,7 @@ fn returning_columns<T: Domain>() -> String {
 pub struct InsertBuilder<T: Domain, C: Creatable> {
     data: C,
     on_conflict: Option<OnConflict>,
-    raw_columns: Vec<(String, String, Vec<Value>)>,
+    raw_columns: Vec<(String, &'static str, Vec<Value>)>,
     _phantom: PhantomData<T>,
 }
 
@@ -389,21 +389,24 @@ impl<T: Domain, C: Creatable> InsertBuilder<T, C> {
     ///   `set_raw` call), its slot is replaced in place so the column is never listed twice and
     ///   parameter indices stay contiguous.
     ///
-    /// Supports `{}` / `$?` sequential placeholders or 1-based `$1`, `$2`, ... positional
-    /// placeholders (see [`crate::Expression::raw`] for validation rules).
+    /// Each rendered expression is wrapped in parentheses inside `VALUES (...)`. Supports
+    /// `{}` / `$?` sequential placeholders or 1-based `$1`, `$2`, ... positional placeholders
+    /// (see [`crate::Expression::raw`] for validation rules, including rejection of comments,
+    /// semicolons, and unbalanced parentheses).
     ///
     /// # Security
     ///
-    /// Only placeholders are rewritten; the remainder of `expr_sql` is emitted verbatim. Never
-    /// interpolate untrusted user input into `expr_sql` — pass dynamic values via `values`.
+    /// `expr_sql` is restricted to `&'static str` so untrusted runtime strings cannot be formatted
+    /// into SQL. Pass dynamic values — including dynamic JSONB keys (e.g.
+    /// `jsonb_build_object({}, {})`) — via `values`.
     pub fn set_raw<V>(
         mut self,
         field: Field<V>,
-        expr_sql: impl Into<String>,
+        expr_sql: &'static str,
         values: Vec<Value>,
     ) -> Self {
         self.raw_columns
-            .push((field.name.to_string(), expr_sql.into(), values));
+            .push((field.name.to_string(), expr_sql, values));
         self
     }
 
@@ -486,8 +489,8 @@ impl<T: Domain, C: Creatable> InsertBuilder<T, C> {
                 }
                 InsertSlot::Raw { expr_sql, values } => {
                     let (rendered, next_idx) =
-                        render_raw_sql_template(&expr_sql, values.len(), param_idx)?;
-                    value_exprs.push(rendered);
+                        render_raw_sql_template(expr_sql, values.len(), param_idx)?;
+                    value_exprs.push(format!("({})", rendered));
                     param_idx = next_idx;
                     all_values.extend(values);
                 }
@@ -1108,7 +1111,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             appended.sql,
-            "INSERT INTO jobs (\"name\", \"priority\", \"created_at\", \"note\") VALUES ($1, $2, now(), CASE WHEN $3 THEN $4 ELSE 'std' END) RETURNING \"id\""
+            "INSERT INTO jobs (\"name\", \"priority\", \"created_at\", \"note\") VALUES ($1, $2, (now()), (CASE WHEN $3 THEN $4 ELSE 'std' END)) RETURNING \"id\""
         );
         assert_eq!(appended.values.len(), 4);
 
@@ -1127,11 +1130,43 @@ mod tests {
         .unwrap();
         assert_eq!(
             overridden.sql,
-            "INSERT INTO jobs (\"name\", \"priority\", \"created_at\") VALUES ($1, CASE WHEN $2 THEN $3 ELSE 1 END, now())"
+            "INSERT INTO jobs (\"name\", \"priority\", \"created_at\") VALUES ($1, (CASE WHEN $2 THEN $3 ELSE 1 END), (now()))"
         );
         assert_eq!(overridden.values.len(), 3);
 
-        // Placeholder mismatch returns InvalidQuery
+        // set_raw composes with ON CONFLICT DO NOTHING and DO UPDATE, and set_raw-added columns
+        // satisfy the update_columns subset validation.
+        let updated_at_field: Field<String> = Field::new("updated_at", "jobs", false);
+        let raw_do_nothing = InsertBuilder::<DummyJob, _>::new(DummyCreateJob {
+            name: "gamma".to_string(),
+            priority: 1,
+        })
+        .set_raw(updated_at_field, "now()", vec![])
+        .on_conflict_do_nothing(ConflictTarget::columns(["name"]))
+        .try_build_sql(Some("\"id\""))
+        .unwrap();
+        assert_eq!(
+            raw_do_nothing.sql,
+            "INSERT INTO jobs (\"name\", \"priority\", \"updated_at\") VALUES ($1, $2, (now())) ON CONFLICT (\"name\") DO NOTHING RETURNING \"id\""
+        );
+
+        let raw_do_update = InsertBuilder::<DummyJob, _>::new(DummyCreateJob {
+            name: "gamma".to_string(),
+            priority: 2,
+        })
+        .set_raw(updated_at_field, "now()", vec![])
+        .on_conflict_do_update(
+            ConflictTarget::columns(["name"]),
+            ["priority", "updated_at"],
+        )
+        .try_build_sql(Some("\"id\""))
+        .unwrap();
+        assert_eq!(
+            raw_do_update.sql,
+            "INSERT INTO jobs (\"name\", \"priority\", \"updated_at\") VALUES ($1, $2, (now())) ON CONFLICT (\"name\") DO UPDATE SET \"priority\" = EXCLUDED.\"priority\", \"updated_at\" = EXCLUDED.\"updated_at\" RETURNING \"id\""
+        );
+
+        // Placeholder mismatch or comment/unbalanced-paren injection returns InvalidQuery
         let invalid = InsertBuilder::<DummyJob, _>::new(DummyCreateJob {
             name: "bad".to_string(),
             priority: 1,
@@ -1139,5 +1174,13 @@ mod tests {
         .set_raw(created_at_field, "now() + {}", vec![])
         .try_build_sql(None);
         assert!(matches!(invalid, Err(Error::InvalidQuery(_))));
+
+        let invalid_comment = InsertBuilder::<DummyJob, _>::new(DummyCreateJob {
+            name: "bad".to_string(),
+            priority: 1,
+        })
+        .set_raw(created_at_field, "now() -- comment", vec![])
+        .try_build_sql(None);
+        assert!(matches!(invalid_comment, Err(Error::InvalidQuery(_))));
     }
 }

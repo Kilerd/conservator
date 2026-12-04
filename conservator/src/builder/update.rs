@@ -1,5 +1,8 @@
 use crate::expression::render_raw_sql_template;
-use crate::{Domain, Error, Executor, Expression, Field, FieldInfo, Selectable, SqlResult, Value};
+use crate::{
+    Domain, Error, Executor, Expression, Field, FieldInfo, Selectable, SqlResult,
+    TransactionalExecutor, Value,
+};
 use std::marker::PhantomData;
 
 enum UpdateAssignment {
@@ -9,7 +12,7 @@ enum UpdateAssignment {
     },
     Raw {
         field: FieldInfo,
-        expr_sql: String,
+        expr_sql: &'static str,
         values: Vec<Value>,
     },
 }
@@ -110,25 +113,28 @@ impl<T: Domain, const SET_CALLED: bool, const FILTER_CALLED: bool>
     /// Set a column to a raw SQL expression with automatically renumbered bound parameters
     /// (for example `"attempts" + 1`, `now()`, or `"metadata" || {}::jsonb`).
     ///
-    /// Supports `{}` / `$?` sequential placeholders or 1-based `$1`, `$2`, ... positional
-    /// placeholders (see [`Expression::raw`] for full placeholder rules). Placeholder errors
-    /// are reported as [`Error::InvalidQuery`] from [`UpdateBuilder::try_build`] and execution
+    /// The rendered expression is wrapped in parentheses (`"col" = (<rendered>)`). Supports
+    /// `{}` / `$?` sequential placeholders or 1-based `$1`, `$2`, ... positional placeholders
+    /// (see [`Expression::raw`] for full placeholder and safety validation rules, including
+    /// rejection of comments, semicolons, and unbalanced parentheses). Validation errors are
+    /// reported as [`Error::InvalidQuery`] from [`UpdateBuilder::try_build`] and execution
     /// methods.
     ///
     /// # Security
     ///
-    /// Only placeholders are rewritten; the rest of `expr_sql` is emitted verbatim. Never
-    /// interpolate untrusted user input into `expr_sql` — pass dynamic values via `values`.
+    /// `expr_sql` is restricted to `&'static str` so untrusted runtime strings cannot be formatted
+    /// into SQL. Pass dynamic values — including dynamic JSONB keys (e.g.
+    /// `jsonb_set("spec", ARRAY[{}], {})`) — via `values`.
     pub fn set_raw<V>(
         self,
         field: Field<V>,
-        expr_sql: impl Into<String>,
+        expr_sql: &'static str,
         values: Vec<Value>,
     ) -> UpdateBuilder<T, true, FILTER_CALLED> {
         let mut updates = self.updates;
         updates.push(UpdateAssignment::Raw {
             field: field.info(),
-            expr_sql: expr_sql.into(),
+            expr_sql,
             values,
         });
         UpdateBuilder::<T, true, FILTER_CALLED> {
@@ -179,8 +185,8 @@ impl<T: Domain> UpdateBuilder<T, true, true> {
                     values: raw_values,
                 } => {
                     let (rendered, next_idx) =
-                        render_raw_sql_template(&expr_sql, raw_values.len(), param_idx)?;
-                    sql.push_str(&format!("\"{}\" = {}", field.name, rendered));
+                        render_raw_sql_template(expr_sql, raw_values.len(), param_idx)?;
+                    sql.push_str(&format!("\"{}\" = ({})", field.name, rendered));
                     param_idx = next_idx;
                     values.extend(raw_values);
                 }
@@ -209,6 +215,12 @@ impl<T: Domain> UpdateBuilder<T, true, true> {
     }
 
     /// 构建 SQL 语句
+    ///
+    /// # Panics
+    ///
+    /// Panics if any [`Self::set_raw`] or [`Expression::raw`] template is invalid (for example
+    /// placeholder mismatch, comments, or unbalanced parentheses). Use [`Self::try_build`] to
+    /// receive [`Error::InvalidQuery`] instead of panicking.
     pub fn build(self) -> SqlResult {
         let mut sql = String::new();
         sql.push_str("UPDATE ");
@@ -233,18 +245,19 @@ impl<T: Domain> UpdateBuilder<T, true, true> {
                     field,
                     expr_sql,
                     values: raw_values,
-                } => match render_raw_sql_template(&expr_sql, raw_values.len(), param_idx) {
-                    Ok((rendered, next_idx)) => {
-                        sql.push_str(&format!("\"{}\" = {}", field.name, rendered));
-                        param_idx = next_idx;
-                        values.extend(raw_values);
-                    }
-                    Err(_) => {
-                        sql.push_str(&format!("\"{}\" = {}", field.name, expr_sql));
-                        param_idx += raw_values.len();
-                        values.extend(raw_values);
-                    }
-                },
+                } => {
+                    let (rendered, next_idx) =
+                        render_raw_sql_template(expr_sql, raw_values.len(), param_idx)
+                            .unwrap_or_else(|err| {
+                                panic!(
+                                    "invalid raw SQL template in UpdateBuilder::build(): {err}; \
+                                     use try_build() to handle errors without panicking"
+                                )
+                            });
+                    sql.push_str(&format!("\"{}\" = ({})", field.name, rendered));
+                    param_idx = next_idx;
+                    values.extend(raw_values);
+                }
             }
         }
 
@@ -268,14 +281,19 @@ impl<T: Domain> UpdateBuilder<T, true, true> {
         executor.execute(&sql_result.sql, &param_refs).await
     }
 
-    /// Execute `UPDATE ... RETURNING` expecting at most one updated row.
+    /// Execute `UPDATE ... RETURNING` inside a transaction, expecting at most one updated row.
     ///
     /// Returns `Ok(None)` when no row matched the `WHERE` filter, `Ok(Some(entity))` when one
     /// row was updated, or `Err(Error::TooManyRows(n))` if more than one row was updated.
-    /// Note: if multiple rows match outside an explicit [`crate::Transaction`], PostgreSQL
-    /// still commits the `UPDATE` before `TooManyRows` is returned; use a transaction (or
-    /// filter on a unique/primary key) when atomicity on unexpected multi-row updates matters.
-    pub async fn returning_optional<E: Executor>(self, executor: &E) -> Result<Option<T>, Error>
+    ///
+    /// Requires a [`TransactionalExecutor`] (such as [`crate::Transaction`] or a savepoint) so
+    /// that an unexpected [`Error::TooManyRows`] can be rolled back atomically instead of
+    /// silently committing multi-row changes under autocommit. Outside a transaction, use
+    /// [`Self::returning_all`] (or start a transaction via `conn.begin().await?`).
+    pub async fn returning_optional<E: TransactionalExecutor>(
+        self,
+        executor: &E,
+    ) -> Result<Option<T>, Error>
     where
         T: Selectable,
     {
@@ -437,7 +455,7 @@ mod tests {
 
         assert_eq!(
             result.sql,
-            "UPDATE users SET \"name\" = $1, \"attempts\" = \"attempts\" + $2 WHERE \"id\" = $3 RETURNING \"id\", \"name\", \"email\""
+            "UPDATE users SET \"name\" = $1, \"attempts\" = (\"attempts\" + $2) WHERE \"id\" = $3 RETURNING \"id\", \"name\", \"email\""
         );
         assert_eq!(result.values.len(), 3);
 
@@ -449,7 +467,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             no_param.sql,
-            "UPDATE users SET \"attempts\" = \"attempts\" + 1 WHERE \"id\" = $1"
+            "UPDATE users SET \"attempts\" = (\"attempts\" + 1) WHERE \"id\" = $1"
         );
         assert_eq!(no_param.values.len(), 1);
 
@@ -459,5 +477,23 @@ mod tests {
             .filter(id_field().eq(7))
             .try_build();
         assert!(matches!(invalid, Err(Error::InvalidQuery(_))));
+
+        // Line comment in set_raw with parameterless filter must be rejected so WHERE cannot
+        // be commented out into a full-table UPDATE
+        let deleted_at: Field<Option<String>> = Field::new("deleted_at", "users", false);
+        let comment_attack = UpdateBuilder::<TestUser>::new()
+            .set_raw(attempts_field(), "now() -- x", vec![])
+            .filter(deleted_at.is_null())
+            .try_build();
+        assert!(matches!(comment_attack, Err(Error::InvalidQuery(_))));
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid raw SQL template")]
+    fn test_update_build_panics_on_invalid_raw_template() {
+        let _ = UpdateBuilder::<TestUser>::new()
+            .set_raw(attempts_field(), "$1 + $2", vec![1i32.into_value()])
+            .filter(id_field().eq(7))
+            .build();
     }
 }

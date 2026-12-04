@@ -73,9 +73,16 @@ fn parse_dollar_quote_tag(bytes: &[u8], start: usize) -> Option<usize> {
 /// - 1-based positional placeholders (`$1`, `$2`, ...), renumbered to `start_param + (idx - 1)`
 ///   with every `1..=value_count` referenced at least once (reusing `$N` is allowed).
 ///
-/// SQL string literals (`'...'`, `E'...'`), quoted identifiers (`"..."`), line/block comments
-/// (`--`, `/* ... */`), dollar-quoted strings (`$$...$$`, `$tag$...$tag$`), and `$` inside
-/// identifiers (`col$1`) are preserved verbatim without placeholder substitution.
+/// SQL string literals (`'...'`, `E'...'`), quoted identifiers (`"..."`), dollar-quoted strings
+/// (`$$...$$`, `$tag$...$tag$`), and `$` inside identifiers (`col$1`) are preserved verbatim
+/// without placeholder substitution.
+///
+/// Outside literals, quoted identifiers, and dollar-quoted strings:
+/// - Line comments (`--`) and block comments (`/* ... */`, closed or unclosed) are rejected.
+/// - Semicolons (`;`) are rejected.
+/// - Parentheses must be balanced and parenthesis depth must never become negative.
+/// - Unterminated string literals, quoted identifiers, or dollar-quoted strings are rejected.
+/// - Placeholders `{}` and `$?` must not immediately follow an identifier character (e.g. `abc{}`).
 pub(crate) fn render_raw_sql_template(
     template: &str,
     value_count: usize,
@@ -98,6 +105,7 @@ pub(crate) fn render_raw_sql_template(
     let mut seq_count = 0usize;
     let mut saw_positional = false;
     let mut used_positional = vec![false; value_count];
+    let mut paren_depth = 0usize;
     let mut i = 0usize;
 
     while i < len {
@@ -112,6 +120,7 @@ pub(crate) fn render_raw_sql_template(
                             || bytes[i - 2] >= 0x80));
                 let start = i;
                 i += 1;
+                let mut closed = false;
                 while i < len {
                     if is_escape_string && bytes[i] == b'\\' && i + 1 < len {
                         i += 2;
@@ -123,9 +132,16 @@ pub(crate) fn render_raw_sql_template(
                             i += 1;
                             continue;
                         }
+                        closed = true;
                         break;
                     }
                     i += 1;
+                }
+                if !closed {
+                    return Err(Error::InvalidQuery(
+                        "raw SQL fragment has unterminated single-quoted string literal"
+                            .to_string(),
+                    ));
                 }
                 out.push_str(&template[start..i]);
             }
@@ -133,6 +149,7 @@ pub(crate) fn render_raw_sql_template(
             b'"' => {
                 let start = i;
                 i += 1;
+                let mut closed = false;
                 while i < len {
                     if bytes[i] == b'"' {
                         i += 1;
@@ -140,41 +157,64 @@ pub(crate) fn render_raw_sql_template(
                             i += 1;
                             continue;
                         }
+                        closed = true;
                         break;
                     }
                     i += 1;
                 }
+                if !closed {
+                    return Err(Error::InvalidQuery(
+                        "raw SQL fragment has unterminated double-quoted identifier".to_string(),
+                    ));
+                }
                 out.push_str(&template[start..i]);
             }
-            // Line comment (-- ... \n).
+            // Line comments (--) can comment out trailing clauses such as WHERE / closing ')'.
             b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
-                let start = i;
-                i += 2;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                out.push_str(&template[start..i]);
+                return Err(Error::InvalidQuery(
+                    "raw SQL fragment must not contain line comments (--)".to_string(),
+                ));
             }
-            // Nested block comment (/* ... */).
+            // Block comments (/* ... */, closed or unclosed) are disallowed in raw fragments.
             b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                let start = i;
-                i += 2;
-                let mut depth = 1usize;
-                while i < len && depth > 0 {
-                    if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                out.push_str(&template[start..i]);
+                return Err(Error::InvalidQuery(
+                    "raw SQL fragment must not contain block comments (/* ... */)".to_string(),
+                ));
             }
-            // Sequential placeholder `{}` outside literals/comments.
+            // Statement-terminating semicolons are disallowed outside literals/dollar-quotes.
+            b';' => {
+                return Err(Error::InvalidQuery(
+                    "raw SQL fragment must not contain semicolons (;)".to_string(),
+                ));
+            }
+            b'(' => {
+                paren_depth += 1;
+                out.push('(');
+                i += 1;
+            }
+            b')' => {
+                if paren_depth == 0 {
+                    return Err(Error::InvalidQuery(
+                        "raw SQL fragment has unbalanced closing parenthesis ')'".to_string(),
+                    ));
+                }
+                paren_depth -= 1;
+                out.push(')');
+                i += 1;
+            }
+            // Sequential placeholder `{}` outside literals/dollar-quotes.
             b'{' if i + 1 < len && bytes[i + 1] == b'}' => {
+                let prev_is_ident_char = i > 0
+                    && (bytes[i - 1].is_ascii_alphanumeric()
+                        || bytes[i - 1] == b'_'
+                        || bytes[i - 1] == b'$'
+                        || bytes[i - 1] >= 0x80);
+                if prev_is_ident_char {
+                    return Err(Error::InvalidQuery(
+                        "placeholder '{}' must not immediately follow an identifier character"
+                            .to_string(),
+                    ));
+                }
                 if saw_positional {
                     return Err(Error::InvalidQuery(
                         "raw SQL fragment cannot mix sequential ({} / $?) and positional ($N) placeholders"
@@ -194,6 +234,12 @@ pub(crate) fn render_raw_sql_template(
                         || bytes[i - 1] == b'$'
                         || bytes[i - 1] >= 0x80);
                 if prev_is_ident_char {
+                    if i + 1 < len && bytes[i + 1] == b'?' {
+                        return Err(Error::InvalidQuery(
+                            "placeholder '$?' must not immediately follow an identifier character"
+                                .to_string(),
+                        ));
+                    }
                     out.push('$');
                     i += 1;
                 } else if i + 1 < len && bytes[i + 1] == b'?' {
@@ -223,8 +269,9 @@ pub(crate) fn render_raw_sql_template(
                         out.push_str(&template[start..end]);
                         i = end;
                     } else {
-                        out.push('$');
-                        i += 1;
+                        return Err(Error::InvalidQuery(
+                            "raw SQL fragment has unterminated dollar-quoted string".to_string(),
+                        ));
                     }
                 } else if i + 1 < len && bytes[i + 1].is_ascii_digit() {
                     if seq_count > 0 {
@@ -275,6 +322,12 @@ pub(crate) fn render_raw_sql_template(
         }
     }
 
+    if paren_depth != 0 {
+        return Err(Error::InvalidQuery(
+            "raw SQL fragment has unclosed parenthesis '('".to_string(),
+        ));
+    }
+
     if saw_positional {
         if let Some(unused_idx) = used_positional.iter().position(|used| !*used) {
             return Err(Error::InvalidQuery(format!(
@@ -293,6 +346,7 @@ pub(crate) fn render_raw_sql_template(
 
 /// SQL 操作符
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Operator {
     /// =
     Eq,
@@ -349,6 +403,7 @@ impl Operator {
 ///
 /// 包含 SQL 片段和绑定的参数值
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Expression {
     /// 比较表达式: field op value
     Comparison {
@@ -368,10 +423,10 @@ pub enum Expression {
         /// 绑定的参数值（与 fields 一一对应）
         values: Vec<Value>,
     },
-    /// 参数化原始 SQL 条件片段（占位符 `{}` / `$?` 或 `$1..$N` 会自动按查询偏移重编号）
+    /// 参数化原始 SQL 条件片段（静态模板，占位符 `{}` / `$?` 或 `$1..$N` 会自动按查询偏移重编号）
     Raw {
-        /// 原始 SQL 模板
-        sql: String,
+        /// 静态原始 SQL 模板
+        sql: &'static str,
         /// 绑定的参数值
         values: Vec<Value>,
     },
@@ -424,27 +479,28 @@ impl Expression {
     /// (`"spec"->>'archived' IS DISTINCT FROM {}`) inside a dynamic [`crate::SelectBuilder`],
     /// [`crate::UpdateBuilder`], or [`crate::DeleteBuilder`].
     ///
-    /// Supported placeholder styles (outside SQL string literals, quoted identifiers, comments,
-    /// and dollar-quoted strings):
-    /// - Sequential: `{}` or `$?` (must match `values.len()` 1-to-1).
+    /// Supported placeholder styles (outside SQL string literals, quoted identifiers, and
+    /// dollar-quoted strings):
+    /// - Sequential: `{}` or `$?` (must match `values.len()` 1-to-1; must not immediately follow
+    ///   an identifier character such as `abc{}`).
     /// - Positional (1-based): `$1`, `$2`, ... (renumbered to the enclosing query's parameter
     ///   offset; the same `$N` may be referenced multiple times, and every `1..=values.len()`
     ///   must be used).
     ///
     /// The rendered SQL is wrapped in parentheses `(...)` so `AND`/`OR` precedence with
-    /// surrounding filters is always preserved. Placeholder mismatches, `$0`, mixing sequential
-    /// and positional placeholders, empty templates, or NUL bytes return [`Error::InvalidQuery`]
-    /// from [`Self::try_build`] and query execution methods.
+    /// surrounding filters is always preserved. Line comments (`--`), block comments (`/* ... */`),
+    /// semicolons (`;`), unbalanced parentheses, unterminated string/identifier/dollar-quote
+    /// literals, placeholder mismatches, `$0`, mixing sequential and positional placeholders,
+    /// empty templates, or NUL bytes return [`Error::InvalidQuery`] from [`Self::try_build`] and
+    /// query execution methods.
     ///
     /// # Security
     ///
-    /// Only parameter placeholders are rewritten; the remainder of `sql` is emitted verbatim.
-    /// Never interpolate untrusted user input into `sql` — always pass dynamic data via `values`.
-    pub fn raw(sql: impl Into<String>, values: Vec<Value>) -> Self {
-        Expression::Raw {
-            sql: sql.into(),
-            values,
-        }
+    /// `sql` is restricted to `&'static str` so untrusted runtime strings cannot be formatted into
+    /// SQL. For dynamic keys (such as a dynamic JSONB key), bind the key as a parameter instead:
+    /// `Expression::raw("\"spec\"->>{} = {}", vec![key.into_value(), val.into_value()])`.
+    pub fn raw(sql: &'static str, values: Vec<Value>) -> Self {
+        Expression::Raw { sql, values }
     }
 
     /// 获取表达式中涉及的所有字段信息
@@ -493,7 +549,13 @@ impl Expression {
 
     /// 生成完整的 SQL 结果
     ///
-    /// 返回包含 SQL 字符串和参数值的 SqlResult
+    /// 返回包含 SQL 字符串和参数值的 SqlResult。
+    ///
+    /// # Panics
+    ///
+    /// Panics if the expression contains an invalid [`Expression::Raw`] template (for example
+    /// placeholder mismatch, comments, or unbalanced parentheses). Use [`Self::try_build`] to
+    /// handle validation errors without panicking.
     pub fn build(self) -> SqlResult {
         let (sql, values, _) = self.build_internal(1);
         SqlResult { sql, values }
@@ -502,7 +564,12 @@ impl Expression {
     /// 从指定的参数索引开始构建 SQL
     ///
     /// 返回 (sql, values, next_param_index)
-    /// 用于在更大的查询中嵌入表达式
+    /// 用于在更大的查询中嵌入表达式。
+    ///
+    /// # Panics
+    ///
+    /// Panics if the expression contains an invalid [`Expression::Raw`] template. Use
+    /// [`Self::try_build_with_offset`] to receive [`Error::InvalidQuery`] instead.
     pub fn build_with_offset(self, start_param: usize) -> (String, Vec<Value>, usize) {
         self.build_internal(start_param)
     }
@@ -545,7 +612,7 @@ impl Expression {
             )),
             Expression::Raw { sql, values } => {
                 let (rendered, next_param) =
-                    render_raw_sql_template(&sql, values.len(), start_param)?;
+                    render_raw_sql_template(sql, values.len(), start_param)?;
                 Ok((format!("({})", rendered), values, next_param))
             }
             Expression::And(left, right) => {
@@ -595,13 +662,14 @@ impl Expression {
                 values,
             } => build_tuple_comparison(fields, operator, values, start_param, use_qualified),
             Expression::Raw { sql, values } => {
-                match render_raw_sql_template(&sql, values.len(), start_param) {
-                    Ok((rendered, next_param)) => (format!("({})", rendered), values, next_param),
-                    Err(_) => {
-                        let next_param = start_param + values.len();
-                        (format!("({})", sql), values, next_param)
-                    }
-                }
+                let (rendered, next_param) =
+                    render_raw_sql_template(sql, values.len(), start_param).unwrap_or_else(|err| {
+                        panic!(
+                            "invalid raw SQL template in Expression::build(): {err}; \
+                             use try_build() to handle errors without panicking"
+                        )
+                    });
+                (format!("({})", rendered), values, next_param)
             }
             Expression::And(left, right) => {
                 let (left_sql, mut left_values, next_param) =
@@ -632,7 +700,12 @@ impl Expression {
 
     /// 生成带表名前缀的 SQL（用于 JOIN 场景）
     ///
-    /// 返回包含 SQL 字符串和参数值的 SqlResult
+    /// 返回包含 SQL 字符串和参数值的 SqlResult。
+    ///
+    /// # Panics
+    ///
+    /// Panics if the expression contains an invalid [`Expression::Raw`] template. Use
+    /// [`Self::try_build_qualified`] to receive [`Error::InvalidQuery`] instead.
     pub fn build_qualified(self) -> SqlResult {
         let (sql, values, _) = self.build_internal_with_qualifier(1, true);
         SqlResult { sql, values }
@@ -990,15 +1063,16 @@ mod tests {
         );
         assert_eq!(res.values.len(), 2);
 
-        // Positional `$1`/`$2` with reuse, comments, dollar quotes, and identifier `$`
+        // Positional `$1`/`$2` with reuse, identifier `$`, and comments/parens/semicolons
+        // safely ignored inside single-quoted literals and dollar-quoted strings.
         let raw_pos = Expression::raw(
-            "col$1 = $1 OR EXISTS (SELECT 1 FROM t WHERE k = $1 AND v = $2 /* $3 */ AND tag = $$ $4 $$)",
+            "col$1 = $1 OR EXISTS (SELECT 1 FROM t WHERE k = $1 AND v = $2 AND note = '-- /* ) ;' AND tag = $$-- /* ( ; $4 $$)",
             vec!["a".to_string().into_value(), 99i32.into_value()],
         );
         let (sql, vals, next) = raw_pos.try_build_with_offset(5).unwrap();
         assert_eq!(
             sql,
-            "(col$1 = $5 OR EXISTS (SELECT 1 FROM t WHERE k = $5 AND v = $6 /* $3 */ AND tag = $$ $4 $$))"
+            "(col$1 = $5 OR EXISTS (SELECT 1 FROM t WHERE k = $5 AND v = $6 AND note = '-- /* ) ;' AND tag = $$-- /* ( ; $4 $$))"
         );
         assert_eq!(vals.len(), 2);
         assert_eq!(next, 7);
@@ -1013,7 +1087,7 @@ mod tests {
         assert_eq!(vals_seq.len(), 2);
         assert_eq!(next_seq, 5);
 
-        // Validation failures
+        // Validation failures: empty, NUL, placeholder count/style errors
         assert!(matches!(
             Expression::raw("   ", vec![]).try_build(),
             Err(Error::InvalidQuery(_))
@@ -1046,6 +1120,55 @@ mod tests {
             Expression::raw("a = $1", vec![1i32.into_value(), 2i32.into_value()]).try_build(),
             Err(Error::InvalidQuery(_))
         ));
+
+        // Security validation failures: comments, unbalanced parens, semicolons, adjacent ident,
+        // unterminated literals
+        assert!(matches!(
+            Expression::raw("x = {}) OR (true", vec![1i32.into_value()]).try_build(),
+            Err(Error::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            Expression::raw("(x = 1", vec![]).try_build(),
+            Err(Error::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            Expression::raw("x = 1 -- comment", vec![]).try_build(),
+            Err(Error::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            Expression::raw("x = 1 /* closed */", vec![]).try_build(),
+            Err(Error::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            Expression::raw("x = 1 /* unclosed", vec![]).try_build(),
+            Err(Error::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            Expression::raw("x = 1; DROP TABLE users", vec![]).try_build(),
+            Err(Error::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            Expression::raw("abc{}", vec![1i32.into_value()]).try_build(),
+            Err(Error::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            Expression::raw("abc$?", vec![1i32.into_value()]).try_build(),
+            Err(Error::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            Expression::raw("x = 'unterminated", vec![]).try_build(),
+            Err(Error::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            Expression::raw("x = $$unterminated", vec![]).try_build(),
+            Err(Error::InvalidQuery(_))
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid raw SQL template")]
+    fn test_expression_build_panics_on_invalid_raw_template() {
+        let _ = Expression::raw("a = $1 AND b = $2", vec![1i32.into_value()]).build();
     }
 
     #[test]

@@ -5,7 +5,7 @@
 
 use chrono::{DateTime, TimeZone, Utc};
 use conservator::{
-    Creatable, Domain, Error, Executor, Expression, IntoValue, PooledConnection,
+    ConflictTarget, Creatable, Domain, Error, Executor, Expression, IntoValue, PooledConnection,
     escape_like_pattern, tuple2, tuple3,
 };
 use deadpool_postgres::{Config, PoolConfig};
@@ -74,7 +74,8 @@ async fn setup_test_db() -> PooledConnection {
                     priority INT NOT NULL DEFAULT 1,
                     attempts INT NOT NULL DEFAULT 0,
                     spec JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    CONSTRAINT uq_tasks_tenant_title UNIQUE (tenant_id, title)
                 );
 
                 CREATE TABLE task_labels (
@@ -309,6 +310,32 @@ async fn test_expression_raw_exists_jsonb_tuple_cursors_count_and_exists() {
     assert_eq!(tenant_safe.len(), 1);
     assert_eq!(tenant_safe[0].tenant_id, 1);
 
+    // 2b. Unbalanced parentheses in Expression::raw are rejected before execution so tenant
+    //     filters cannot be bypassed, while `--` and `)` inside string / dollar-quoted literals
+    //     are allowed and execute cleanly against PostgreSQL.
+    let paren_attack = Task::select()
+        .filter(Task::COLUMNS.tenant_id.eq(1))
+        .filter(Expression::raw(
+            "\"priority\" = {}) OR (true",
+            vec![1i32.into_value()],
+        ))
+        .all(&pool)
+        .await
+        .unwrap_err();
+    assert!(matches!(paren_attack, Error::InvalidQuery(_)));
+
+    let literal_dashes_and_parens = Task::select()
+        .filter(Task::COLUMNS.tenant_id.eq(1))
+        .filter(Expression::raw(
+            "\"title\" != '-- )' AND \"title\" != $$-- (not a comment)$$ AND \"priority\" = {}",
+            vec![1i32.into_value()],
+        ))
+        .all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(literal_dashes_and_parens.len(), 1);
+    assert_eq!(literal_dashes_and_parens[0].id, tasks[0].id);
+
     // 3. Tuple2 keyset cursor pagination (ORDER BY updated_at DESC, id DESC) across ties
     let page1 = Task::select()
         .filter(Task::COLUMNS.tenant_id.eq(1))
@@ -435,27 +462,33 @@ async fn test_update_set_if_some_set_raw_and_update_delete_returning() {
     .unwrap();
 
     // 1. set_if_some (Some updates, None skips; Option<Option<T>> sets NULL) + set_raw ("attempts" + 1, now(), JSONB ||)
-    //    + returning_optional on single row
+    //    + returning_optional inside a Transaction (required by TransactionalExecutor)
     let patch_title: Option<String> = Some("job-1-patched".to_string());
     let patch_priority: Option<i32> = None; // skipped
     let patch_desc: Option<Option<String>> = Some(None); // explicitly set NULL
 
-    let updated = Task::update()
-        .set_raw(Task::COLUMNS.updated_at, "now()", vec![])
-        .set_raw(Task::COLUMNS.attempts, "\"attempts\" + 1", vec![])
-        .set_raw(
-            Task::COLUMNS.spec,
-            "\"spec\" || {}",
-            vec![json!({"patched": true}).into_value()],
-        )
-        .set_if_some(Task::COLUMNS.title, patch_title)
-        .set_if_some(Task::COLUMNS.priority, patch_priority)
-        .set_if_some(Task::COLUMNS.description, patch_desc)
-        .filter(Task::COLUMNS.id.eq(tasks[0].id))
-        .returning_optional(&pool)
-        .await
-        .unwrap()
-        .expect("expected 1 updated row");
+    let updated = {
+        let mut conn = pool.get().await.unwrap();
+        let tx = conn.begin().await.unwrap();
+        let row = Task::update()
+            .set_raw(Task::COLUMNS.updated_at, "now()", vec![])
+            .set_raw(Task::COLUMNS.attempts, "\"attempts\" + 1", vec![])
+            .set_raw(
+                Task::COLUMNS.spec,
+                "\"spec\" || {}",
+                vec![json!({"patched": true}).into_value()],
+            )
+            .set_if_some(Task::COLUMNS.title, patch_title)
+            .set_if_some(Task::COLUMNS.priority, patch_priority)
+            .set_if_some(Task::COLUMNS.description, patch_desc)
+            .filter(Task::COLUMNS.id.eq(tasks[0].id))
+            .returning_optional(&tx)
+            .await
+            .unwrap()
+            .expect("expected 1 updated row");
+        tx.commit().await.unwrap();
+        row
+    };
 
     assert_eq!(updated.id, tasks[0].id);
     assert_eq!(updated.title, "job-1-patched");
@@ -465,24 +498,58 @@ async fn test_update_set_if_some_set_raw_and_update_delete_returning() {
     assert_eq!(updated.spec, json!({"a": 1, "patched": true}));
     assert!(updated.updated_at > old_ts);
 
-    // 2. Update returning_optional -> None when 0 rows match; TooManyRows(2) when 2 rows match
-    let updated_none = Task::update()
-        .set_raw(Task::COLUMNS.attempts, "\"attempts\" + 1", vec![])
-        .filter(Task::COLUMNS.id.eq(999_999))
-        .returning_optional(&pool)
-        .await
-        .unwrap();
-    assert_eq!(updated_none, None);
-
-    let err_multi_update = Task::update()
-        .set_raw(Task::COLUMNS.attempts, "\"attempts\" + 1", vec![])
-        .filter(Task::COLUMNS.tenant_id.eq(1))
-        .returning_optional(&pool)
+    // 1b. Line-comment attack in UpdateBuilder::set_raw with a parameterless filter is rejected
+    //     before hitting PostgreSQL, leaving rows untouched.
+    let comment_attack_err = Task::update()
+        .set_raw(Task::COLUMNS.updated_at, "now() -- x", vec![])
+        .filter(Task::COLUMNS.description.is_null())
+        .execute(&pool)
         .await
         .unwrap_err();
-    assert!(matches!(err_multi_update, Error::TooManyRows(2)));
+    assert!(matches!(comment_attack_err, Error::InvalidQuery(_)));
+    let job2_untouched = Task::fetch_one_by_pk(&tasks[1].id, &pool).await.unwrap();
+    assert_eq!(job2_untouched.updated_at, old_ts);
 
-    // 3. Update returning_all updates and returns all matching rows
+    // 2. Update returning_optional inside a transaction:
+    //    - 0 matching rows -> Ok(None)
+    //    - 2 matching rows -> Err(Error::TooManyRows(2)); rolling back leaves rows unmodified.
+    {
+        let mut conn = pool.get().await.unwrap();
+        let tx = conn.begin().await.unwrap();
+        let updated_none = Task::update()
+            .set_raw(Task::COLUMNS.attempts, "\"attempts\" + 1", vec![])
+            .filter(Task::COLUMNS.id.eq(999_999))
+            .returning_optional(&tx)
+            .await
+            .unwrap();
+        assert_eq!(updated_none, None);
+
+        let err_multi_update = Task::update()
+            .set_raw(Task::COLUMNS.attempts, "\"attempts\" + 1", vec![])
+            .filter(Task::COLUMNS.tenant_id.eq(1))
+            .returning_optional(&tx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_multi_update, Error::TooManyRows(2)));
+        tx.rollback().await.unwrap();
+    }
+    // Verify rollback undid the multi-row update completely
+    assert_eq!(
+        Task::fetch_one_by_pk(&tasks[0].id, &pool)
+            .await
+            .unwrap()
+            .attempts,
+        1
+    );
+    assert_eq!(
+        Task::fetch_one_by_pk(&tasks[1].id, &pool)
+            .await
+            .unwrap()
+            .attempts,
+        0
+    );
+
+    // 3. Update returning_all updates and returns all matching rows outside a transaction
     let updated_all = Task::update()
         .set_raw(
             Task::COLUMNS.attempts,
@@ -496,21 +563,26 @@ async fn test_update_set_if_some_set_raw_and_update_delete_returning() {
     assert_eq!(updated_all.len(), 2);
     assert!(updated_all.iter().all(|t| t.attempts >= 5));
 
-    // 4. Delete returning_optional (0 -> None, 1 -> Some) and returning_all
-    let deleted_none = Task::delete()
-        .filter(Task::COLUMNS.id.eq(999_999))
-        .returning_optional(&pool)
-        .await
-        .unwrap();
-    assert_eq!(deleted_none, None);
+    // 4. Delete returning_optional inside a transaction (0 -> None, 1 -> Some) and returning_all
+    {
+        let mut conn = pool.get().await.unwrap();
+        let tx = conn.begin().await.unwrap();
+        let deleted_none = Task::delete()
+            .filter(Task::COLUMNS.id.eq(999_999))
+            .returning_optional(&tx)
+            .await
+            .unwrap();
+        assert_eq!(deleted_none, None);
 
-    let deleted_one = Task::delete()
-        .filter(Task::COLUMNS.id.eq(tasks[0].id))
-        .returning_optional(&pool)
-        .await
-        .unwrap()
-        .expect("expected deleted task");
-    assert_eq!(deleted_one.id, tasks[0].id);
+        let deleted_one = Task::delete()
+            .filter(Task::COLUMNS.id.eq(tasks[0].id))
+            .returning_optional(&tx)
+            .await
+            .unwrap()
+            .expect("expected deleted task");
+        assert_eq!(deleted_one.id, tasks[0].id);
+        tx.commit().await.unwrap();
+    }
 
     // Insert one more so 2 rows remain, then test Delete returning_all
     let extra = CreateTask {
@@ -608,4 +680,68 @@ async fn test_insert_builder_set_raw_expressions_and_override() {
     .await
     .unwrap_err();
     assert!(matches!(err, Error::InvalidQuery(_)));
+
+    // 4. set_raw + on_conflict_do_nothing inside a transaction returns Ok(None) on conflict
+    //    without putting PostgreSQL into 25P02 aborted-transaction state.
+    {
+        let mut conn = pool.get().await.unwrap();
+        let tx = conn.begin().await.unwrap();
+        let skipped = CreateTaskMinimal {
+            tenant_id: 7,
+            title: "expr-insert".to_string(), // conflicts with row inserted in step 1
+            priority: 42,
+        }
+        .insert::<Task>()
+        .set_raw(Task::COLUMNS.updated_at, "now()", vec![])
+        .on_conflict_do_nothing(ConflictTarget::columns(["tenant_id", "title"]))
+        .returning_entity_optional(&tx)
+        .await
+        .unwrap();
+        assert_eq!(skipped, None);
+
+        // Transaction is still healthy (not 25P02): subsequent query on &tx succeeds
+        let count_in_tx = Task::select()
+            .filter(Task::COLUMNS.tenant_id.eq(7))
+            .count(&tx)
+            .await
+            .unwrap();
+        assert_eq!(count_in_tx, 2);
+        tx.commit().await.unwrap();
+    }
+
+    // 5. set_raw + on_conflict_do_update: column appended via set_raw (`updated_at = now()`)
+    //    is recognized as part of the effective INSERT column list so EXCLUDED."updated_at"
+    //    refreshes the timestamp on conflict.
+    let old_ts = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
+    let seeded = CreateTask {
+        tenant_id: 7,
+        title: "upsert-raw-ts".to_string(),
+        description: Some("seed".to_string()),
+        priority: 1,
+        spec: json!({}),
+        updated_at: old_ts,
+    }
+    .insert::<Task>()
+    .returning_entity(&pool)
+    .await
+    .unwrap();
+    assert_eq!(seeded.updated_at, old_ts);
+
+    let upserted = CreateTaskMinimal {
+        tenant_id: 7,
+        title: "upsert-raw-ts".to_string(),
+        priority: 88,
+    }
+    .insert::<Task>()
+    .set_raw(Task::COLUMNS.updated_at, "now()", vec![])
+    .on_conflict_do_update(
+        ConflictTarget::columns(["tenant_id", "title"]),
+        ["priority", "updated_at"],
+    )
+    .returning_entity(&pool)
+    .await
+    .unwrap();
+    assert_eq!(upserted.id, seeded.id);
+    assert_eq!(upserted.priority, 88);
+    assert!(upserted.updated_at > old_ts);
 }
