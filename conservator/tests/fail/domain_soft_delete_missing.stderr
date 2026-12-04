@@ -1,0 +1,16 @@
+error[E0277]: the trait bound `Tag: SoftDeleteDomain` is not satisfied
+  --> tests/fail/domain_soft_delete_missing.rs:17:25
+   |
+17 |     let _ = live_rows::<Tag>();
+   |                         ^^^ unsatisfied trait bound
+   |
+help: the trait `SoftDeleteDomain` is not implemented for `Tag`
+  --> tests/fail/domain_soft_delete_missing.rs:6:1
+   |
+ 6 | pub struct Tag {
+   | ^^^^^^^^^^^^^^
+note: required by a bound in `live_rows`
+  --> tests/fail/domain_soft_delete_missing.rs:12:17
+   |
+12 | fn live_rows<D: SoftDeleteDomain>() -> Expression {
+   |                 ^^^^^^^^^^^^^^^^ required by this bound in `live_rows`

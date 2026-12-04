@@ -20,6 +20,56 @@ struct DomainFieldOpt {
     ty: syn::Type,
     #[darling(default)]
     primary_key: Option<bool>,
+    /// `#[domain(owner)]`：属主列，生成 `OwnedDomain` 实现
+    #[darling(default)]
+    owner: bool,
+    /// `#[domain(soft_delete)]`：软删除列（`Option<T>`，`NULL` 表示未删除），生成 `SoftDeleteDomain` 实现
+    #[darling(default)]
+    soft_delete: bool,
+}
+
+/// 一个带标记属性的列：(字段名, 字段类型, 是否主键)
+type MarkedField = (syn::Ident, syn::Type, bool);
+
+/// 找出带某个标记属性的唯一字段；出现多个时报错
+fn single_marked_field(
+    fields: &[DomainFieldOpt],
+    is_marked: impl Fn(&DomainFieldOpt) -> bool,
+    duplicate_msg: &'static str,
+) -> Result<Option<MarkedField>, (Span, &'static str)> {
+    let mut found: Option<MarkedField> = None;
+    for field in fields.iter().filter(|field| is_marked(field)) {
+        let Some(ident) = field.ident.clone() else {
+            continue;
+        };
+        if found.is_some() {
+            return Err((ident.span(), duplicate_msg));
+        }
+        found = Some((ident, field.ty.clone(), field.primary_key == Some(true)));
+    }
+    Ok(found)
+}
+
+/// `Option<T>` 字段类型中的 `T`（按语法识别 `Option<T>` / `std::option::Option<T>` 等写法）
+fn option_inner_type(ty: &syn::Type) -> Option<&syn::Type> {
+    let syn::Type::Path(type_path) = ty else {
+        return None;
+    };
+    if type_path.qself.is_some() {
+        return None;
+    }
+    let segment = type_path.path.segments.last()?;
+    if segment.ident != "Option" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return None;
+    };
+    let mut type_args = args.args.iter();
+    match (type_args.next(), type_args.next()) {
+        (Some(syn::GenericArgument::Type(inner)), None) => Some(inner),
+        _ => None,
+    }
 }
 
 fn update_sql(table_name: &str, primary_field_name: &str, non_pk_fields: &[syn::Ident]) -> String {
@@ -62,6 +112,51 @@ pub(crate) fn handler(
             })
         })
         .collect();
+
+    // `#[domain(owner)]` / `#[domain(soft_delete)]` 各最多一个
+    if let Some(field) = fields
+        .fields
+        .iter()
+        .find(|field| field.owner && field.soft_delete)
+    {
+        return Err((
+            field
+                .ident
+                .as_ref()
+                .map_or_else(|| x1.span(), |ident| ident.span()),
+            "a field cannot be both #[domain(owner)] and #[domain(soft_delete)]",
+        ));
+    }
+    if let Some(field) = fields
+        .fields
+        .iter()
+        .find(|field| field.soft_delete && field.primary_key == Some(true))
+    {
+        return Err((
+            field
+                .ident
+                .as_ref()
+                .map_or_else(|| x1.span(), |ident| ident.span()),
+            "the primary key cannot be the #[domain(soft_delete)] column",
+        ));
+    }
+    let owner_field = single_marked_field(
+        &fields.fields,
+        |field| field.owner,
+        "multiple #[domain(owner)] fields; mark exactly one owner column",
+    )?;
+    let soft_delete_field = single_marked_field(
+        &fields.fields,
+        |field| field.soft_delete,
+        "multiple #[domain(soft_delete)] fields; mark exactly one soft-delete column",
+    )?;
+    let soft_delete_inner_ty = match &soft_delete_field {
+        Some((_, field_ty, _)) => Some(option_inner_type(field_ty).cloned().ok_or((
+            field_ty.span(),
+            "#[domain(soft_delete)] needs a field written as `Option<T>`: `NULL` marks a live row",
+        ))?),
+        None => None,
+    };
 
     let non_pk_field_names = fields
         .fields
@@ -127,6 +222,38 @@ pub(crate) fn handler(
         .collect();
 
     let update_sql = update_sql(&crud_opts.table, &pk_field_name, &non_pk_field_names);
+
+    // `#[domain(owner)]` → `impl OwnedDomain`
+    let owned_domain_impl = owner_field.map(|(field_ident, field_ty, is_pk)| {
+        let field_name = field_ident.to_string();
+        quote! {
+            impl ::conservator::OwnedDomain for #ident {
+                type Owner = #field_ty;
+
+                const OWNER_COLUMN: ::conservator::Field<#field_ty> =
+                    ::conservator::Field::new(#field_name, #table_name, #is_pk);
+
+                fn owner(&self) -> &Self::Owner {
+                    &self.#field_ident
+                }
+            }
+        }
+    });
+
+    // `#[domain(soft_delete)]` → `impl SoftDeleteDomain`（`DeletedAt` 是 `Option<T>` 里的 `T`）
+    let soft_delete_impl = soft_delete_field.zip(soft_delete_inner_ty).map(
+        |((field_ident, field_ty, is_pk), inner_ty)| {
+            let field_name = field_ident.to_string();
+            quote! {
+                impl ::conservator::SoftDeleteDomain for #ident {
+                    type DeletedAt = #inner_ty;
+
+                    const SOFT_DELETE_COLUMN: ::conservator::Field<#field_ty> =
+                        ::conservator::Field::new(#field_name, #table_name, #is_pk);
+                }
+            }
+        },
+    );
 
     // 生成 FromRow 的字段名
     let field_idents: Vec<_> = all_fields
@@ -210,6 +337,10 @@ pub(crate) fn handler(
             Ok(())
         }
     }
+
+    #owned_domain_impl
+
+    #soft_delete_impl
 
     };
     Ok(ret)

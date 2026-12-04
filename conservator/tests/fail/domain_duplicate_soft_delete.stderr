@@ -1,0 +1,5 @@
+error: multiple #[domain(soft_delete)] fields; mark exactly one soft-delete column
+  --> tests/fail/domain_duplicate_soft_delete.rs:13:9
+   |
+13 |     pub archived_at: Option<DateTime<Utc>>,
+   |         ^^^^^^^^^^^

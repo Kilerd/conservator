@@ -134,6 +134,95 @@ pub struct User {
 The `#[derive(Domain)]` macro automatically generates:
 - `Selectable` trait implementation (with `COLUMN_NAMES` and `from_row`)
 - `Domain` trait implementation with CRUD methods
+- An inherent `COLUMNS` constant with one typed `Field<T>` per column
+- `OwnedDomain` / `SoftDeleteDomain` implementations for fields marked `#[domain(owner)]` /
+  `#[domain(soft_delete)]` (see below)
+
+#### Owner and Soft-Delete Columns for Generic Code
+
+`User::COLUMNS` is an inherent constant, so generic code bounded by `D: Domain` cannot see it.
+Mark the column that scopes rows to an owner with `#[domain(owner)]` and a nullable soft-delete
+column with `#[domain(soft_delete)]`; the derive then implements `OwnedDomain`
+(`D::Owner`, `D::OWNER_COLUMN`, `row.owner()`) and `SoftDeleteDomain` (`D::DeletedAt`,
+`D::SOFT_DELETE_COLUMN`), and generic code can build scoped queries through the traits alone:
+
+```rust
+use chrono::{DateTime, Utc};
+use conservator::{Domain, OwnedDomain, SelectBuilder, SoftDeleteDomain};
+use uuid::Uuid;
+
+#[derive(Debug, Domain)]
+#[domain(table = "orders")]
+pub struct Order {
+    #[domain(primary_key)]
+    pub id: i64,
+    #[domain(owner)]
+    pub tenant_id: Uuid,
+    #[domain(soft_delete)]
+    pub deleted_at: Option<DateTime<Utc>>, // NULL = live row
+    pub total_cents: i64,
+}
+
+fn scoped<D>(owner: D::Owner) -> SelectBuilder<D>
+where
+    D: Domain + OwnedDomain + SoftDeleteDomain,
+{
+    D::select()
+        .filter(D::OWNER_COLUMN.eq(owner))
+        .filter(D::SOFT_DELETE_COLUMN.is_null())
+}
+
+// SELECT ... FROM orders WHERE ("tenant_id" = $1 AND "deleted_at" IS NULL)
+let live_orders = scoped::<Order>(tenant_id).all(&pool).await?;
+
+// Check the owner of a new value before a plain insert (not a guard for save / upsert, see below)
+fn belongs_to<D: OwnedDomain>(row: &D, current: &D::Owner) -> bool
+where
+    D::Owner: PartialEq,
+{
+    row.owner() == current
+}
+```
+
+Rules:
+
+- At most one `owner` and one `soft_delete` field per entity, and not on the same field.
+- The owner column may be the primary key. Keep it `NOT NULL`: with an `Option<T>` owner,
+  `OWNER_COLUMN.eq(None)` matches no row, so rows without an owner are invisible to scoped
+  queries rather than shared.
+- The soft-delete field must be written as `Option<T>` (any other type, including a type alias,
+  is a compile error) and cannot be the primary key.
+- Entities without these attributes do not implement the traits, so passing them to such generic
+  code fails to compile.
+
+Nothing is filtered automatically: `find_by_pk` / `fetch_one_by_pk` / `fetch_all` /
+`delete_by_pk` / `save` do not add these filters, so don't expose them directly from a scoped
+repository.
+
+`row.owner()` is the owner of the value in memory, not of the row that already has the same key
+in the database. Checking it guards a plain `insert` (a key conflict fails with a unique
+violation), but not writes that match an existing row by key:
+
+- `save()` runs `UPDATE .. SET <every non-primary-key column> WHERE <pk> = $n` with no owner
+  condition. A value carrying another owner's primary key and the current owner passes the check
+  and overwrites that row, moving it to the current owner (`save()` also writes the soft-delete
+  column back, so it can restore a soft-deleted row). Don't call `save()` on values whose primary
+  key comes from untrusted input.
+- `on_conflict_do_update` has no owner condition either. Don't use it for owner-scoped upserts
+  unless the conflict target includes the owner column (a unique index on `(owner, ..)`), so a
+  conflict with another owner's row fails instead of updating it.
+- Update with the owner in the filter and check the affected row count, or lock the row first
+  with an owner-scoped `select().for_update()` in the same transaction:
+
+```rust
+let pk: Field<D::PrimaryKey> = Field::new(D::PK_FIELD_NAME, D::TABLE_NAME, true);
+let affected = D::update()
+    .set(D::SOFT_DELETE_COLUMN, Some(now))
+    .filter(D::OWNER_COLUMN.eq(current) & pk.eq(id))
+    .execute(&tx)
+    .await?;
+if affected != 1 { /* not found (or not yours) */ }
+```
 
 ### Auto-generated Methods
 
@@ -588,6 +677,8 @@ pub struct Item {
 |-------|-------------|--------------|
 | `Selectable` | Lightweight trait with `COLUMN_NAMES` and `from_row` | `#[derive(Selectable)]` |
 | `Domain` | Full CRUD operations, inherits `Selectable` | `#[derive(Domain)]` |
+| `OwnedDomain` | Typed owner column (`OWNER_COLUMN`) for generic code | `#[derive(Domain)]` + `#[domain(owner)]` |
+| `SoftDeleteDomain` | Typed nullable soft-delete column (`SOFT_DELETE_COLUMN`) for generic code | `#[derive(Domain)]` + `#[domain(soft_delete)]` |
 | `Creatable` | For INSERT data structures | `#[derive(Creatable)]` |
 | `SqlType` | Custom type support for PostgreSQL | Manual impl |
 | `Executor` | Database execution abstraction | Auto-implemented |
