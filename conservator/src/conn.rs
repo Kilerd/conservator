@@ -6,25 +6,48 @@ use crate::{Error, Executor};
 use async_trait::async_trait;
 use deadpool_postgres::{Config, Pool, Runtime};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 use tokio_postgres::{NoTls, Row, Socket, types::FromSql, types::ToSql};
 
 /// SSL/TLS mode parsed from a PostgreSQL connection URL (`?sslmode=...`).
+///
+/// Semantics are aligned with PostgreSQL's `libpq`, except that omitting `sslmode` always uses
+/// plaintext (`NoTls`) so enabling the `tls-rustls` Cargo feature is strictly additive and does
+/// not alter existing connections.
+///
+/// | `sslmode` | `libpq` behavior | `conservator` (`tls-rustls` enabled) | `conservator` (default features) |
+/// |---|---|---|---|
+/// | *(omitted)* | `prefer` (try TLS, no verify, fallback to plaintext) | Plaintext (`NoTls`, purely additive) | Plaintext (`NoTls`) |
+/// | `disable` | Plaintext only | Plaintext (`NoTls`) | Plaintext (`NoTls`) |
+/// | `prefer` | Try TLS (no cert check); fallback to plaintext if server declines | Try TLS (no cert check); fallback to plaintext on server `'N'` | Plaintext (`NoTls`) |
+/// | `require` | Require TLS (no cert check; acts as `verify-ca` when `sslrootcert` is set) | Require TLS (no cert check; acts as `verify-ca` when `sslrootcert` is set) | `Err(Error::Tls)` |
+/// | `verify-ca` | Require TLS; verify certificate chain against CA (no hostname check) | Require TLS; verify cert chain against `sslrootcert` or `webpki-roots` (no hostname check) | `Err(Error::Tls)` |
+/// | `verify-full` | Require TLS; verify certificate chain and hostname | Require TLS; verify cert chain and hostname against `sslrootcert` or `webpki-roots` | `Err(Error::Tls)` |
+///
+/// **Production recommendation:** Always use `sslmode=verify-full` (with `sslrootcert=/path/to/ca.pem`
+/// for private CAs) in production to protect against man-in-the-middle attacks.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SslMode {
     /// Do not use TLS (`sslmode=disable`).
     Disable,
-    /// Attempt TLS and fall back to plaintext if the server does not support TLS (`sslmode=prefer`).
+    /// Attempt TLS without certificate verification and fall back to plaintext if the server
+    /// declines TLS (`sslmode=prefer`).
     Prefer,
-    /// Require TLS encryption (`sslmode=require`).
+    /// Require TLS encryption without certificate verification (`sslmode=require`).
     ///
-    /// When the `tls-rustls` feature is enabled, server certificates and hostnames are verified
-    /// against bundled Mozilla WebPKI root certificates (`webpki-roots`). For self-signed or
-    /// private CA certificates, pass a custom TLS connector via
-    /// [`PooledConnection::from_url_with_tls`] or [`PooledConnection::from_config_with_tls`].
+    /// Matching `libpq`, if `sslrootcert` is also provided in the URL, certificate chain
+    /// verification (`verify-ca`) is enforced.
     Require,
-    /// Require TLS with full CA and hostname verification (`sslmode=verify-full`).
+    /// Require TLS and verify the server certificate chain against `sslrootcert` (or bundled
+    /// `webpki-roots` when omitted), without verifying the server hostname (`sslmode=verify-ca`).
+    VerifyCa,
+    /// Require TLS with full certificate chain and hostname verification against `sslrootcert`
+    /// (or bundled `webpki-roots` when omitted) (`sslmode=verify-full`).
+    ///
+    /// Recommended for production deployments.
     VerifyFull,
 }
 
@@ -35,14 +58,10 @@ impl SslMode {
             "disable" => Ok(Self::Disable),
             "prefer" => Ok(Self::Prefer),
             "require" => Ok(Self::Require),
+            "verify-ca" => Ok(Self::VerifyCa),
             "verify-full" => Ok(Self::VerifyFull),
-            "verify-ca" => Err(Error::UrlParse(
-                "unsupported sslmode 'verify-ca': rustls always verifies hostnames; \
-                 use 'verify-full' or pass a custom TLS connector via `from_url_with_tls`"
-                    .to_string(),
-            )),
             other => Err(Error::UrlParse(format!(
-                "unsupported sslmode '{}': expected one of disable, prefer, require, verify-full",
+                "unsupported sslmode '{}': expected one of disable, prefer, require, verify-ca, verify-full",
                 other
             ))),
         }
@@ -54,20 +73,233 @@ impl From<SslMode> for deadpool_postgres::SslMode {
         match mode {
             SslMode::Disable => deadpool_postgres::SslMode::Disable,
             SslMode::Prefer => deadpool_postgres::SslMode::Prefer,
-            SslMode::Require | SslMode::VerifyFull => deadpool_postgres::SslMode::Require,
+            SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => {
+                deadpool_postgres::SslMode::Require
+            }
         }
     }
 }
 
 #[cfg(feature = "tls-rustls")]
-fn build_default_rustls_connector() -> Result<tokio_postgres_rustls::MakeRustlsConnect, Error> {
-    use std::sync::Arc;
-
-    let root_store =
-        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+fn default_rustls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     // tokio-postgres-rustls 0.13 already depends on ring; keep ring to avoid pulling aws-lc-rs.
     #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    std::sync::Arc::new(rustls::crypto::ring::default_provider())
+}
+
+#[cfg(feature = "tls-rustls")]
+fn load_root_cert_store(ssl_root_cert: Option<&Path>) -> Result<rustls::RootCertStore, Error> {
+    if let Some(path) = ssl_root_cert {
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+
+        let mut root_store = rustls::RootCertStore::empty();
+        let iter = CertificateDer::pem_file_iter(path).map_err(|e| {
+            Error::Tls(format!(
+                "failed to open sslrootcert '{}': {}",
+                path.display(),
+                e
+            ))
+        })?;
+        let mut loaded = 0usize;
+        for cert in iter {
+            let cert = cert.map_err(|e| {
+                Error::Tls(format!(
+                    "failed to parse PEM certificate from sslrootcert '{}': {}",
+                    path.display(),
+                    e
+                ))
+            })?;
+            root_store.add(cert).map_err(|e| {
+                Error::Tls(format!(
+                    "failed to add certificate from sslrootcert '{}': {}",
+                    path.display(),
+                    e
+                ))
+            })?;
+            loaded += 1;
+        }
+        if loaded == 0 {
+            return Err(Error::Tls(format!(
+                "no PEM certificates found in sslrootcert '{}'",
+                path.display()
+            )));
+        }
+        Ok(root_store)
+    } else {
+        Ok(rustls::RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        ))
+    }
+}
+
+/// Server certificate verifier for `sslmode=prefer` and `sslmode=require` (without `sslrootcert`).
+///
+/// Encrypts the connection and verifies TLS handshake signatures, but skips CA and hostname
+/// validation to match PostgreSQL `libpq` semantics.
+#[cfg(feature = "tls-rustls")]
+#[derive(Debug)]
+struct NoCertificateVerification {
+    provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
+}
+
+#[cfg(feature = "tls-rustls")]
+impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Server certificate verifier for `sslmode=verify-ca` (and `sslmode=require` with `sslrootcert`).
+///
+/// Delegates full certificate chain, validity, and signature verification to `WebPkiServerVerifier`
+/// while ignoring only hostname mismatch errors.
+#[cfg(feature = "tls-rustls")]
+#[derive(Debug)]
+struct CaOnlyServerCertVerifier {
+    inner: std::sync::Arc<rustls::client::WebPkiServerVerifier>,
+}
+
+#[cfg(feature = "tls-rustls")]
+impl rustls::client::danger::ServerCertVerifier for CaOnlyServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(verified) => Ok(verified),
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName
+                | rustls::CertificateError::NotValidForNameContext { .. },
+            )) => Ok(rustls::client::danger::ServerCertVerified::assertion()),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+#[cfg(feature = "tls-rustls")]
+fn build_rustls_no_verify_connector() -> Result<tokio_postgres_rustls::MakeRustlsConnect, Error> {
+    use std::sync::Arc;
+
+    let provider = default_rustls_provider();
+    let verifier = Arc::new(NoCertificateVerification {
+        provider: Arc::clone(&provider),
+    });
+    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Tls(e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+
+    Ok(tokio_postgres_rustls::MakeRustlsConnect::new(tls_config))
+}
+
+#[cfg(feature = "tls-rustls")]
+fn build_rustls_verify_ca_connector(
+    ssl_root_cert: Option<&Path>,
+) -> Result<tokio_postgres_rustls::MakeRustlsConnect, Error> {
+    use std::sync::Arc;
+
+    let root_store = load_root_cert_store(ssl_root_cert)?;
+    let provider = default_rustls_provider();
+    let webpki_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(root_store),
+        Arc::clone(&provider),
+    )
+    .build()
+    .map_err(|e| Error::Tls(e.to_string()))?;
+    let verifier = Arc::new(CaOnlyServerCertVerifier {
+        inner: webpki_verifier,
+    });
+    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Tls(e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+
+    Ok(tokio_postgres_rustls::MakeRustlsConnect::new(tls_config))
+}
+
+#[cfg(feature = "tls-rustls")]
+fn build_rustls_verify_full_connector(
+    ssl_root_cert: Option<&Path>,
+) -> Result<tokio_postgres_rustls::MakeRustlsConnect, Error> {
+    let root_store = load_root_cert_store(ssl_root_cert)?;
+    let provider = default_rustls_provider();
     let tls_config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::Tls(e.to_string()))?
@@ -77,7 +309,14 @@ fn build_default_rustls_connector() -> Result<tokio_postgres_rustls::MakeRustlsC
     Ok(tokio_postgres_rustls::MakeRustlsConnect::new(tls_config))
 }
 
-fn parse_url_to_config(url: &str) -> Result<(Config, Option<SslMode>), Error> {
+#[derive(Debug)]
+struct ParsedUrlConfig {
+    config: Config,
+    ssl_mode: Option<SslMode>,
+    ssl_root_cert: Option<PathBuf>,
+}
+
+fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
     let parsed_url = url::Url::parse(url).map_err(|e| Error::UrlParse(e.to_string()))?;
 
     let mut config = Config::new();
@@ -102,6 +341,7 @@ fn parse_url_to_config(url: &str) -> Result<(Config, Option<SslMode>), Error> {
     }
 
     let mut parsed_ssl_mode: Option<SslMode> = None;
+    let mut ssl_root_cert: Option<PathBuf> = None;
 
     for (key, value) in parsed_url.query_pairs() {
         match key.as_ref() {
@@ -109,6 +349,19 @@ fn parse_url_to_config(url: &str) -> Result<(Config, Option<SslMode>), Error> {
                 let mode = SslMode::parse(value.as_ref())?;
                 parsed_ssl_mode = Some(mode);
                 config.ssl_mode = Some(mode.into());
+            }
+            "sslrootcert" => {
+                if value.is_empty() {
+                    return Err(Error::UrlParse("sslrootcert must not be empty".to_string()));
+                }
+                ssl_root_cert = Some(PathBuf::from(value.as_ref()));
+            }
+            "sslcert" | "sslkey" | "sslpassword" => {
+                return Err(Error::UrlParse(format!(
+                    "query parameter '{}' is not supported by from_url; pass a custom TLS \
+                     connector via `from_url_with_tls` or `from_config_with_tls`",
+                    key
+                )));
             }
             "application_name" => {
                 if !value.is_empty() {
@@ -122,13 +375,22 @@ fn parse_url_to_config(url: &str) -> Result<(Config, Option<SslMode>), Error> {
                         value
                     ))
                 })?;
-                config.connect_timeout = Some(Duration::from_secs(secs));
+                if secs > 0 {
+                    config.connect_timeout = Some(Duration::from_secs(secs));
+                } else {
+                    // Matching libpq and tokio-postgres, connect_timeout=0 disables timeout.
+                    config.connect_timeout = None;
+                }
             }
             _ => {}
         }
     }
 
-    Ok((config, parsed_ssl_mode))
+    Ok(ParsedUrlConfig {
+        config,
+        ssl_mode: parsed_ssl_mode,
+        ssl_root_cert,
+    })
 }
 
 /// Quote a PostgreSQL identifier safely (`"` escaped as `""`).
@@ -174,19 +436,26 @@ impl PooledConnection {
     /// Create a connection pool from a PostgreSQL connection URL.
     ///
     /// Supports query parameters:
-    /// - `sslmode`: `disable`, `prefer`, `require`, or `verify-full`
+    /// - `sslmode`: `disable`, `prefer`, `require`, `verify-ca`, or `verify-full`
+    /// - `sslrootcert`: path to a PEM CA certificate bundle (used by `verify-ca`, `verify-full`,
+    ///   and `require`; when omitted, bundled `webpki-roots` are used for `verify-ca` / `verify-full`)
     /// - `application_name`: PostgreSQL session application name
-    /// - `connect_timeout`: connection timeout in seconds
+    /// - `connect_timeout`: connection timeout in seconds (`0` disables timeout, matching `libpq`)
     ///
-    /// # TLS behavior
+    /// # TLS behavior (compared with `libpq`)
     ///
-    /// - With the `tls-rustls` feature enabled, `prefer` (the default when `sslmode` is omitted),
-    ///   `require`, and `verify-full` use `rustls` with bundled WebPKI root certificates
-    ///   (`webpki-roots`). `disable` always uses plaintext (`NoTls`).
-    /// - Without the `tls-rustls` feature, `disable`, `prefer`, and omitted `sslmode` use
-    ///   `NoTls` (backward compatible). `require` and `verify-full` return [`Error::Tls`].
-    /// - For custom CA certificates or client authentication, use
-    ///   [`Self::from_url_with_tls`] or [`Self::from_config_with_tls`].
+    /// | `sslmode` | `libpq` | `conservator` (`tls-rustls`) | `conservator` (default) |
+    /// |---|---|---|---|
+    /// | *(omitted)* | `prefer` | Plaintext (`NoTls`, purely additive) | Plaintext (`NoTls`) |
+    /// | `disable` | Plaintext | Plaintext (`NoTls`) | Plaintext (`NoTls`) |
+    /// | `prefer` | TLS (no verify), fallback to plaintext | TLS (no verify), fallback on `'N'` | Plaintext (`NoTls`) |
+    /// | `require` | TLS (no verify); `verify-ca` if `sslrootcert` set | TLS (no verify); `verify-ca` if `sslrootcert` set | `Err(Error::Tls)` |
+    /// | `verify-ca` | TLS + CA chain check | TLS + CA chain check (`sslrootcert` or `webpki-roots`) | `Err(Error::Tls)` |
+    /// | `verify-full` | TLS + CA chain + hostname check | TLS + CA chain + hostname check (`sslrootcert` or `webpki-roots`) | `Err(Error::Tls)` |
+    ///
+    /// **Production recommendation:** Always use `sslmode=verify-full` in production (adding
+    /// `sslrootcert=/path/to/ca.pem` for private CAs). For client certificates (mTLS) or custom
+    /// `rustls` configuration, use [`Self::from_url_with_tls`] or [`Self::from_config_with_tls`].
     ///
     /// # Example
     ///
@@ -195,21 +464,30 @@ impl PooledConnection {
     ///
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
     /// let pool = PooledConnection::from_url(
-    ///     "postgres://user:pass@localhost:5432/dbname?sslmode=prefer",
+    ///     "postgres://user:pass@localhost:5432/dbname?sslmode=verify-full",
     /// )?;
     /// let mut conn = pool.get().await?;
     /// # Ok(())
     /// # }
     /// ```
     pub fn from_url(url: &str) -> Result<Self, Error> {
-        let (config, ssl_mode) = parse_url_to_config(url)?;
-        Self::create_pool_for_ssl_mode(config, ssl_mode)
+        let parsed = parse_url_to_config(url)?;
+        Self::create_pool_for_ssl_mode(
+            parsed.config,
+            parsed.ssl_mode,
+            parsed.ssl_root_cert.as_deref(),
+        )
     }
 
     /// Create a connection pool from a PostgreSQL connection URL and a custom TLS connector.
     ///
     /// Parses host, port, credentials, database name, `sslmode`, `application_name`, and
     /// `connect_timeout` from `url` and configures the pool with the provided `tls` connector.
+    /// Certificate verification is controlled entirely by `tls` (any `sslrootcert` parameter in
+    /// `url` is not loaded automatically by this method).
+    ///
+    /// When building a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider`
+    /// so applications with multiple crypto providers in their dependency graph do not panic.
     ///
     /// # Example
     ///
@@ -233,18 +511,22 @@ impl PooledConnection {
         T::TlsConnect: Sync + Send,
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
-        let (config, _ssl_mode) = parse_url_to_config(url)?;
-        Self::from_config_with_tls(config, tls)
+        let parsed = parse_url_to_config(url)?;
+        Self::from_config_with_tls(parsed.config, tls)
     }
 
     /// Create a connection pool from a `deadpool_postgres::Config`.
     ///
     /// Respects `config.ssl_mode`:
-    /// - `Some(SslMode::Disable)` always uses `NoTls`.
-    /// - With the `tls-rustls` feature enabled, `None` (default `Prefer`), `Prefer`, and
-    ///   `Require` use `rustls` with bundled WebPKI root certificates.
-    /// - Without `tls-rustls`, `None` and `Prefer` use `NoTls`, while `Require` returns
-    ///   [`Error::Tls`].
+    /// - `None` and `Some(SslMode::Disable)` always use `NoTls` (enabling `tls-rustls` is purely
+    ///   additive when `ssl_mode` is omitted).
+    /// - With `tls-rustls` enabled, `Some(SslMode::Prefer)` and `Some(SslMode::Require)` use
+    ///   `rustls` without certificate verification (matching `libpq`). Because
+    ///   `deadpool_postgres::SslMode` has no `VerifyCa`/`VerifyFull` variants, use
+    ///   [`Self::from_url`] (with `sslmode=verify-full`) or [`Self::from_config_with_tls`] for
+    ///   verified TLS in production.
+    /// - Without `tls-rustls`, `None`, `Disable`, and `Prefer` use `NoTls`, while `Require`
+    ///   returns [`Error::Tls`].
     ///
     /// # Example
     ///
@@ -275,7 +557,7 @@ impl PooledConnection {
             deadpool_postgres::SslMode::Require => SslMode::Require,
             _ => SslMode::Require,
         });
-        Self::create_pool_for_ssl_mode(config, ssl_mode)
+        Self::create_pool_for_ssl_mode(config, ssl_mode, None)
     }
 
     /// Create a connection pool from a `deadpool_postgres::Config` and a custom TLS connector.
@@ -295,28 +577,62 @@ impl PooledConnection {
     }
 
     #[cfg(feature = "tls-rustls")]
-    fn create_pool_for_ssl_mode(config: Config, ssl_mode: Option<SslMode>) -> Result<Self, Error> {
-        match ssl_mode {
-            Some(SslMode::Disable) => Self::from_config_with_tls(config, NoTls),
-            Some(SslMode::Prefer | SslMode::Require | SslMode::VerifyFull) | None => {
-                let tls = build_default_rustls_connector()?;
+    fn create_pool_for_ssl_mode(
+        config: Config,
+        ssl_mode: Option<SslMode>,
+        ssl_root_cert: Option<&Path>,
+    ) -> Result<Self, Error> {
+        match (ssl_mode, ssl_root_cert) {
+            (None, None) | (Some(SslMode::Disable), _) => Self::from_config_with_tls(config, NoTls),
+            (None, Some(_)) => Err(Error::Tls(
+                "sslrootcert requires an explicit sslmode (require, verify-ca, or verify-full)"
+                    .to_string(),
+            )),
+            (Some(SslMode::Prefer), _) | (Some(SslMode::Require), None) => {
+                let tls = build_rustls_no_verify_connector()?;
+                Self::from_config_with_tls(config, tls)
+            }
+            (Some(SslMode::Require), Some(root_cert)) => {
+                let tls = build_rustls_verify_ca_connector(Some(root_cert))?;
+                Self::from_config_with_tls(config, tls)
+            }
+            (Some(SslMode::VerifyCa), root_cert) => {
+                let tls = build_rustls_verify_ca_connector(root_cert)?;
+                Self::from_config_with_tls(config, tls)
+            }
+            (Some(SslMode::VerifyFull), root_cert) => {
+                let tls = build_rustls_verify_full_connector(root_cert)?;
                 Self::from_config_with_tls(config, tls)
             }
         }
     }
 
     #[cfg(not(feature = "tls-rustls"))]
-    fn create_pool_for_ssl_mode(config: Config, ssl_mode: Option<SslMode>) -> Result<Self, Error> {
-        match ssl_mode {
-            Some(SslMode::Disable | SslMode::Prefer) | None => {
+    fn create_pool_for_ssl_mode(
+        config: Config,
+        ssl_mode: Option<SslMode>,
+        ssl_root_cert: Option<&Path>,
+    ) -> Result<Self, Error> {
+        match (ssl_mode, ssl_root_cert) {
+            (None, None) | (Some(SslMode::Disable | SslMode::Prefer), _) => {
                 Self::from_config_with_tls(config, NoTls)
             }
-            Some(SslMode::Require) => Err(Error::Tls(
+            (None, Some(_)) => Err(Error::Tls(
+                "sslrootcert requires TLS support; enable the `tls-rustls` feature \
+                 or use `from_url_with_tls` / `from_config_with_tls`"
+                    .to_string(),
+            )),
+            (Some(SslMode::Require), _) => Err(Error::Tls(
                 "sslmode=require requires TLS support; enable the `tls-rustls` feature \
                  or use `from_url_with_tls` / `from_config_with_tls`"
                     .to_string(),
             )),
-            Some(SslMode::VerifyFull) => Err(Error::Tls(
+            (Some(SslMode::VerifyCa), _) => Err(Error::Tls(
+                "sslmode=verify-ca requires TLS support; enable the `tls-rustls` feature \
+                 or use `from_url_with_tls` / `from_config_with_tls`"
+                    .to_string(),
+            )),
+            (Some(SslMode::VerifyFull), _) => Err(Error::Tls(
                 "sslmode=verify-full requires TLS support; enable the `tls-rustls` feature \
                  or use `from_url_with_tls` / `from_config_with_tls`"
                     .to_string(),
@@ -326,7 +642,11 @@ impl PooledConnection {
 
     /// 获取连接池的引用
     ///
-    /// 用于直接访问底层的 `deadpool_postgres::Pool`
+    /// 用于直接访问底层的 `deadpool_postgres::Pool`。
+    ///
+    /// Note: The returned `deadpool_postgres::Pool`'s `Debug` implementation prints the
+    /// configured PostgreSQL `user` and `host` (passwords are redacted). Format
+    /// [`PooledConnection`] directly if you want user- and host-free debug output.
     pub fn pool(&self) -> &Pool {
         &self.pool
     }
@@ -353,6 +673,10 @@ impl PooledConnection {
     }
 }
 
+/// Exposes the underlying `deadpool_postgres::Pool`.
+///
+/// Note: `deadpool_postgres::Pool`'s `Debug` implementation prints the configured PostgreSQL
+/// `user` and `host` (passwords are redacted).
 impl AsRef<Pool> for PooledConnection {
     fn as_ref(&self) -> &Pool {
         &self.pool
@@ -744,46 +1068,82 @@ mod tests {
         assert_eq!(SslMode::parse("Prefer").unwrap(), SslMode::Prefer);
         assert_eq!(SslMode::parse("require").unwrap(), SslMode::Require);
         assert_eq!(SslMode::parse("REQUIRE").unwrap(), SslMode::Require);
+        assert_eq!(SslMode::parse("verify-ca").unwrap(), SslMode::VerifyCa);
+        assert_eq!(SslMode::parse("Verify-CA").unwrap(), SslMode::VerifyCa);
         assert_eq!(SslMode::parse("verify-full").unwrap(), SslMode::VerifyFull);
         assert_eq!(SslMode::parse("Verify-Full").unwrap(), SslMode::VerifyFull);
     }
 
     #[test]
     fn test_ssl_mode_parse_rejects_unsupported_values() {
-        let verify_ca_err = SslMode::parse("verify-ca").unwrap_err();
-        assert!(matches!(verify_ca_err, Error::UrlParse(_)));
-        assert!(verify_ca_err.to_string().contains("verify-ca"));
-
         let invalid_err = SslMode::parse("invalid").unwrap_err();
         assert!(matches!(invalid_err, Error::UrlParse(_)));
+
+        let allow_err = SslMode::parse("allow").unwrap_err();
+        assert!(matches!(allow_err, Error::UrlParse(_)));
     }
 
     #[test]
     fn test_parse_url_query_params() {
-        let (config, ssl_mode) = parse_url_to_config(
+        let parsed = parse_url_to_config(
             "postgres://alice:secret@db.example.com:5433/app_db\
-             ?sslmode=verify-full&application_name=my_app&connect_timeout=15&unknown=ignored",
+             ?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem\
+             &application_name=my_app&connect_timeout=15&unknown=ignored",
         )
         .unwrap();
 
-        assert_eq!(config.host.as_deref(), Some("db.example.com"));
-        assert_eq!(config.port, Some(5433));
-        assert_eq!(config.user.as_deref(), Some("alice"));
-        assert_eq!(config.password.as_deref(), Some("secret"));
-        assert_eq!(config.dbname.as_deref(), Some("app_db"));
-        assert_eq!(ssl_mode, Some(SslMode::VerifyFull));
-        assert_eq!(config.ssl_mode, Some(deadpool_postgres::SslMode::Require));
-        assert_eq!(config.application_name.as_deref(), Some("my_app"));
-        assert_eq!(config.connect_timeout, Some(Duration::from_secs(15)));
+        assert_eq!(parsed.config.host.as_deref(), Some("db.example.com"));
+        assert_eq!(parsed.config.port, Some(5433));
+        assert_eq!(parsed.config.user.as_deref(), Some("alice"));
+        assert_eq!(parsed.config.password.as_deref(), Some("secret"));
+        assert_eq!(parsed.config.dbname.as_deref(), Some("app_db"));
+        assert_eq!(parsed.ssl_mode, Some(SslMode::VerifyFull));
+        assert_eq!(
+            parsed.ssl_root_cert.as_deref(),
+            Some(Path::new("/etc/ssl/ca.pem"))
+        );
+        assert_eq!(
+            parsed.config.ssl_mode,
+            Some(deadpool_postgres::SslMode::Require)
+        );
+        assert_eq!(parsed.config.application_name.as_deref(), Some("my_app"));
+        assert_eq!(parsed.config.connect_timeout, Some(Duration::from_secs(15)));
     }
 
     #[test]
-    fn test_parse_url_invalid_connect_timeout() {
+    fn test_parse_url_connect_timeout_zero_disables_timeout() {
+        let parsed =
+            parse_url_to_config("postgres://alice:secret@localhost:5432/app_db?connect_timeout=0")
+                .unwrap();
+        assert_eq!(parsed.config.connect_timeout, None);
+
+        let overridden = parse_url_to_config(
+            "postgres://alice:secret@localhost:5432/app_db?connect_timeout=10&connect_timeout=0",
+        )
+        .unwrap();
+        assert_eq!(overridden.config.connect_timeout, None);
+    }
+
+    #[test]
+    fn test_parse_url_rejects_invalid_and_unsupported_ssl_params() {
         let err = parse_url_to_config(
             "postgres://alice:secret@localhost:5432/app_db?connect_timeout=abc",
         )
-        .unwrap_err();
+        .expect_err("expected UrlParse error for non-numeric connect_timeout");
         assert!(matches!(err, Error::UrlParse(_)));
+
+        let empty_root = parse_url_to_config(
+            "postgres://alice:secret@localhost:5432/app_db?sslmode=verify-ca&sslrootcert=",
+        )
+        .expect_err("expected UrlParse error for empty sslrootcert");
+        assert!(matches!(empty_root, Error::UrlParse(_)));
+
+        for param in ["sslcert=/tmp/c.pem", "sslkey=/tmp/k.pem", "sslpassword=pw"] {
+            let url = format!("postgres://alice:secret@localhost:5432/app_db?{param}");
+            let unsupported = parse_url_to_config(&url)
+                .expect_err("expected UrlParse error for unsupported client-cert URL parameter");
+            assert!(matches!(unsupported, Error::UrlParse(_)));
+        }
     }
 
     #[test]
@@ -795,6 +1155,14 @@ mod tests {
             PooledConnection::from_url("postgres://u:p@localhost:5432/db?sslmode=prefer").is_ok()
         );
         assert!(PooledConnection::from_url("postgres://u:p@localhost:5432/db").is_ok());
+    }
+
+    #[test]
+    fn test_from_url_sslrootcert_without_sslmode_returns_tls_error() {
+        let err =
+            PooledConnection::from_url("postgres://u:p@localhost:5432/db?sslrootcert=/tmp/ca.pem")
+                .expect_err("sslrootcert without sslmode must fail");
+        assert!(matches!(err, Error::Tls(_)));
     }
 
     #[test]
@@ -824,16 +1192,13 @@ mod tests {
 
     #[cfg(not(feature = "tls-rustls"))]
     #[test]
-    fn test_from_url_require_and_verify_full_fail_without_tls_feature() {
-        let err_req =
-            PooledConnection::from_url("postgres://u:p@localhost:5432/db?sslmode=require")
+    fn test_from_url_tls_modes_fail_without_tls_feature() {
+        for mode in ["require", "verify-ca", "verify-full"] {
+            let url = format!("postgres://u:p@localhost:5432/db?sslmode={mode}");
+            let err = PooledConnection::from_url(&url)
                 .expect_err("expected TLS error when tls-rustls feature is disabled");
-        assert!(matches!(err_req, Error::Tls(_)));
-
-        let err_full =
-            PooledConnection::from_url("postgres://u:p@localhost:5432/db?sslmode=verify-full")
-                .expect_err("expected TLS error when tls-rustls feature is disabled");
-        assert!(matches!(err_full, Error::Tls(_)));
+            assert!(matches!(err, Error::Tls(_)));
+        }
 
         let mut cfg = Config::new();
         cfg.host = Some("localhost".to_string());
@@ -846,14 +1211,24 @@ mod tests {
 
     #[cfg(feature = "tls-rustls")]
     #[test]
-    fn test_from_url_require_and_verify_full_succeed_with_tls_feature() {
-        assert!(
-            PooledConnection::from_url("postgres://u:p@localhost:5432/db?sslmode=require").is_ok()
-        );
-        assert!(
-            PooledConnection::from_url("postgres://u:p@localhost:5432/db?sslmode=verify-full")
-                .is_ok()
-        );
+    fn test_from_url_tls_modes_and_sslrootcert_errors_with_tls_feature() {
+        for mode in ["require", "verify-ca", "verify-full"] {
+            let url = format!("postgres://u:p@localhost:5432/db?sslmode={mode}");
+            assert!(
+                PooledConnection::from_url(&url).is_ok(),
+                "sslmode={mode} should construct pool with tls-rustls enabled"
+            );
+        }
+
+        // Missing sslrootcert file fails at pool creation time for require/verify-ca/verify-full
+        for mode in ["require", "verify-ca", "verify-full"] {
+            let url = format!(
+                "postgres://u:p@localhost:5432/db?sslmode={mode}&sslrootcert=/nonexistent/conservator-ca.pem"
+            );
+            let err = PooledConnection::from_url(&url)
+                .expect_err("missing sslrootcert file must fail with Error::Tls");
+            assert!(matches!(err, Error::Tls(_)));
+        }
 
         let mut cfg = Config::new();
         cfg.host = Some("localhost".to_string());

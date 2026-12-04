@@ -26,8 +26,8 @@ tokio = { version = "1", features = ["full"] }
 ```rust
 use conservator::PooledConnection;
 
-// Create connection pool from URL (supports ?sslmode=disable|prefer|require|verify-full,
-// application_name, and connect_timeout)
+// Create connection pool from URL (supports ?sslmode=disable|prefer|require|verify-ca|verify-full,
+// sslrootcert, application_name, and connect_timeout)
 // PooledConnection is Clone (Arc-backed) and implements safe Debug without exposing credentials.
 let pool = PooledConnection::from_url("postgres://user:pass@localhost:5432/dbname")?;
 
@@ -50,17 +50,33 @@ conservator = { version = "0.2", features = ["tls-rustls"] }
 ```rust
 use conservator::PooledConnection;
 
-// Connect to a TLS-enabled PostgreSQL server using bundled Mozilla WebPKI roots
+// Connect to a TLS-enabled PostgreSQL server using bundled Mozilla WebPKI roots (recommended for production)
 let pool = PooledConnection::from_url(
     "postgres://user:pass@db.example.com:5432/dbname?sslmode=verify-full",
 )?;
+
+// Or verify against a private CA bundle via sslrootcert:
+let private_ca_pool = PooledConnection::from_url(
+    "postgres://user:pass@db.internal:5432/dbname?sslmode=verify-full&sslrootcert=/etc/ssl/pg-ca.pem",
+)?;
 ```
 
-Supported `sslmode` values:
-- `disable`: Plaintext only (`NoTls`).
-- `prefer` (default when omitted): Negotiates TLS with `rustls` when `tls-rustls` is enabled and falls back to plaintext if the server does not support TLS; uses `NoTls` when `tls-rustls` is not enabled.
-- `require` / `verify-full`: Requires TLS. With `tls-rustls`, both verify the server certificate and hostname against `webpki-roots`; without `tls-rustls`, returns `Error::Tls`.
-- For private/self-signed CAs or mTLS, pass a custom connector via `PooledConnection::from_url_with_tls(url, tls)` or `PooledConnection::from_config_with_tls(config, tls)`.
+> **Production recommendation:** Always use `sslmode=verify-full` (adding `sslrootcert=/path/to/ca.pem` for private CAs) in production to protect against man-in-the-middle attacks.
+
+`sslmode` semantics compared with PostgreSQL `libpq`:
+
+| `sslmode` | `libpq` | `conservator` (`tls-rustls` enabled) | `conservator` (default features) |
+|---|---|---|---|
+| *(omitted)* | `prefer` (try TLS, no verify, fallback) | Plaintext (`NoTls`) — enabling `tls-rustls` is strictly additive | Plaintext (`NoTls`) |
+| `disable` | Plaintext only | Plaintext (`NoTls`) | Plaintext (`NoTls`) |
+| `prefer` | Try TLS (no cert check); fallback to plaintext | Try TLS (no cert check); fallback to plaintext if server replies `'N'` | Plaintext (`NoTls`) |
+| `require` | Require TLS (no cert check; `verify-ca` if `sslrootcert` set) | Require TLS (no cert check; `verify-ca` if `sslrootcert` set) | `Err(Error::Tls)` |
+| `verify-ca` | Require TLS + CA chain check (no hostname check) | Require TLS + CA chain check (`sslrootcert` or `webpki-roots`) | `Err(Error::Tls)` |
+| `verify-full` | Require TLS + CA chain + hostname check | Require TLS + CA chain + hostname check (`sslrootcert` or `webpki-roots`) | `Err(Error::Tls)` |
+
+Notes:
+- `connect_timeout=0` disables the connection timeout (matching `libpq`).
+- For client certificates (mTLS) or advanced `rustls` settings, pass a custom connector via `PooledConnection::from_url_with_tls(url, tls)` or `PooledConnection::from_config_with_tls(config, tls)`. When constructing a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider(...)` so applications with multiple crypto providers in their dependency graph do not panic.
 
 ### Define Domain Entity
 
