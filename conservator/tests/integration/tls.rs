@@ -163,7 +163,7 @@ async fn test_from_url_percent_decoded_credentials_and_dbname() {
     assert_eq!(current_db, "my db-1");
 }
 
-#[cfg(feature = "tls-rustls")]
+#[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
 mod rustls_tests {
     use super::*;
     use conservator::{Error, MakeRustlsConnect};
@@ -406,13 +406,23 @@ HBA\n";
         })
     }
 
+    #[cfg(feature = "tls-rustls")]
+    fn test_rustls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    }
+
+    #[cfg(all(feature = "tls-rustls-ring", not(feature = "tls-rustls")))]
+    fn test_rustls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+        #[allow(deprecated)]
+        Arc::new(rustls::crypto::ring::default_provider())
+    }
+
     fn custom_rustls_connector(cert_der: &[u8]) -> MakeRustlsConnect {
         let mut root_store = rustls::RootCertStore::empty();
         root_store
             .add(rustls::pki_types::CertificateDer::from(cert_der.to_vec()))
             .unwrap();
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = test_rustls_provider();
         let tls_config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
