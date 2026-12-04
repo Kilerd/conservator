@@ -177,7 +177,7 @@ jobs:
       - name: Run TLS integration tests (tls-rustls-ring / ring)
         run: cargo test -p conservator --test integration --features tls-rustls-ring -- tls --test-threads=20
 
-      - name: Run integration tests (all features: tls-rustls + tls-rustls-ring)
+      - name: Run integration tests (all features — tls-rustls + tls-rustls-ring)
         run: cargo test --test integration --all-features -- --test-threads=20
 
   trybuild:
