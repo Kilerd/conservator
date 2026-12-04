@@ -90,6 +90,79 @@ async fn test_from_url_sslmode_disable_prefer_and_query_params() {
     tx.commit().await.unwrap();
 }
 
+#[tokio::test]
+async fn test_from_url_percent_decoded_credentials_and_dbname() {
+    let port = plain_postgres().get_host_port_ipv4(5432);
+    let admin = PooledConnection::from_url(&format!(
+        "postgres://postgres:postgres@127.0.0.1:{port}/postgres?sslmode=disable"
+    ))
+    .unwrap();
+
+    // Create a role whose username contains `@` and password contains `@`, `%`, `:`, `/`, `+`,
+    // and a database whose name contains a space, then connect using percent-encoded URI syntax.
+    {
+        let conn = admin.get().await.unwrap();
+        conn.client()
+            .batch_execute(
+                r#"
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'user@percent') THEN
+                        CREATE ROLE "user@percent" LOGIN PASSWORD 'p@ss%w0rd:1/2+3';
+                    END IF;
+                END
+                $$;
+                "#,
+            )
+            .await
+            .unwrap();
+        let db_exists: bool = conn
+            .query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = 'my db-1')",
+                &[],
+            )
+            .await
+            .unwrap();
+        if !db_exists {
+            conn.client()
+                .batch_execute(r#"CREATE DATABASE "my db-1" OWNER "user@percent""#)
+                .await
+                .unwrap();
+        }
+    }
+
+    // Confirm PostgreSQL rejects an incorrect/un-decoded password for this role with SQLSTATE 28P01
+    let wrong_pw_pool = PooledConnection::from_url(&format!(
+        "postgres://user%40percent:wrong_password@127.0.0.1:{port}/my%20db-1?sslmode=disable"
+    ))
+    .unwrap();
+    let wrong_pw_err = wrong_pw_pool
+        .get()
+        .await
+        .expect_err("PostgreSQL must enforce password authentication for the test role");
+    assert_eq!(
+        wrong_pw_err.sql_state(),
+        Some(&conservator::SqlState::INVALID_PASSWORD),
+        "expected PostgreSQL SQLSTATE 28P01 (invalid_password), got: {wrong_pw_err}"
+    );
+
+    // Connect with percent-encoded username, password (`@`, `%`, `:`, `/`, `+`), and dbname (`%20`)
+    let decoded_pool = PooledConnection::from_url(&format!(
+        "postgres://user%40percent:p%40ss%25w0rd%3A1%2F2+3@127.0.0.1:{port}/my%20db-1?sslmode=disable"
+    ))
+    .unwrap();
+    let current_user: String = decoded_pool
+        .query_scalar("SELECT current_user::text", &[])
+        .await
+        .unwrap();
+    let current_db: String = decoded_pool
+        .query_scalar("SELECT current_database()::text", &[])
+        .await
+        .unwrap();
+    assert_eq!(current_user, "user@percent");
+    assert_eq!(current_db, "my db-1");
+}
+
 #[cfg(feature = "tls-rustls")]
 mod rustls_tests {
     use super::*;

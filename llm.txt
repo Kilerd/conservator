@@ -31,12 +31,19 @@ pub struct CreateUser {
 use conservator::PooledConnection;
 
 // Plain / default (omitted sslmode uses NoTls unless sslrootcert=system, which defaults to verify-full)
-// Query params: sslmode=disable|prefer|require|verify-ca|verify-full, sslrootcert=<pem>|system
-// (`system` maps to bundled webpki-roots and requires/defaults to verify-full; verify-ca requires a PEM path),
-// sslnegotiation=postgres|direct (`direct` falls back to SSLRequest and requires require/verify-ca/verify-full),
-// channel_binding=disable|prefer|require, application_name=<name>, connect_timeout=<seconds> (0 disables timeout).
-// Unsupported libpq security/routing params (sslcert, sslkey, sslpassword, sslcrl, sslcrldir,
-// host) return Error::UrlParse (use from_config / from_config_with_tls instead).
+// Supported query params: sslmode=disable|prefer|require|verify-ca|verify-full,
+// sslrootcert=<pem>|system (`system` maps to bundled webpki-roots and requires/defaults to verify-full;
+// verify-ca requires a PEM path), sslnegotiation=postgres|direct (`direct` falls back to SSLRequest and
+// requires require/verify-ca/verify-full), channel_binding=disable|prefer|require, application_name,
+// fallback_application_name, options, connect_timeout (0 disables), tcp_user_timeout, keepalives,
+// keepalives_idle, keepalives_interval, keepalives_count/keepalives_retries,
+// target_session_attrs=any|read-write|read-only, load_balance_hosts=disable|random, hostaddr,
+// user/password/dbname/port query overrides, gssencmode=disable, sslsni=1.
+// IPv6 literal hosts (`[::1]`) are stripped of brackets automatically.
+// Non-lowercase keys (e.g. SSLMODE / sslMode), valid-in-libpq but unsupported params (sslcert, sslkey,
+// sslpassword, sslcrl, sslcrldir, host, passfile, service, etc.), and unrecognized keys return distinct
+// Error::UrlParse errors (use from_config / from_config_with_tls instead). User, password, dbname, and
+// query keys/values are percent-decoded per RFC 3986 (+ preserved literally; encode literal % as %25).
 // PooledConnection implements Clone (cheap Arc clone for shared app state) and credential-safe Debug.
 let pool = PooledConnection::from_url("postgres://user:pass@localhost:5432/db")?;
 
