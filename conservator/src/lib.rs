@@ -21,7 +21,9 @@ pub use builder::{
     Order, OrderByExpr, OrderedField, RowLockStrength, RowLockWait, SelectBuilder, UpdateBuilder,
     random,
 };
-pub use conn::{Connection, PooledConnection, SslMode, Transaction};
+pub use conn::{
+    Connection, DEFAULT_STATEMENT_CACHE_CAPACITY, PooledConnection, SslMode, Transaction,
+};
 pub use error::Error;
 pub use executor::Executor;
 pub use expression::{Expression, FieldInfo, Operator, SqlResult};

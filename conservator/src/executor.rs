@@ -161,28 +161,45 @@ impl Executor for tokio_postgres::Client {
 
 /// 为 `deadpool_postgres::Transaction` 实现 `Executor` trait
 ///
-/// `deadpool_postgres::Transaction` 通过 `Deref` 实现为 `tokio_postgres::Transaction`，
-/// 所以我们可以直接调用底层的方法。
+/// Always uses `prepare_cached` on the connection's `StatementCache` with no toggle,
+/// LRU capacity bound, or automatic `0A000` stale-statement eviction. Prefer
+/// [`crate::Transaction`] (via [`crate::PooledConnection`]) when you need caching
+/// controls, bounded LRU eviction, or `0A000` handling.
 #[async_trait]
 impl<'a> Executor for deadpool_postgres::Transaction<'a> {
     async fn execute(&self, query: &str, params: &[&(dyn ToSql + Sync)]) -> Result<u64, Error> {
-        // 通过 Deref 访问 tokio_postgres::Transaction
-        Executor::execute(self as &tokio_postgres::Transaction, query, params).await
+        let stmt = self.prepare_cached(query).await?;
+        <tokio_postgres::Transaction as tokio_postgres::GenericClient>::execute(self, &stmt, params)
+            .await
+            .map_err(Error::from)
     }
 
     async fn query_one(&self, query: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Row, Error> {
-        Executor::query_one(self as &tokio_postgres::Transaction, query, params).await
+        let stmt = self.prepare_cached(query).await?;
+        <tokio_postgres::Transaction as tokio_postgres::GenericClient>::query_one(
+            self, &stmt, params,
+        )
+        .await
+        .map_err(Error::from)
     }
 
     async fn query(&self, query: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>, Error> {
-        Executor::query(self as &tokio_postgres::Transaction, query, params).await
+        let stmt = self.prepare_cached(query).await?;
+        <tokio_postgres::Transaction as tokio_postgres::GenericClient>::query(self, &stmt, params)
+            .await
+            .map_err(Error::from)
     }
 
     async fn query_scalar<T>(&self, query: &str, params: &[&(dyn ToSql + Sync)]) -> Result<T, Error>
     where
         T: for<'r> FromSql<'r>,
     {
-        Executor::query_scalar(self as &tokio_postgres::Transaction, query, params).await
+        let stmt = self.prepare_cached(query).await?;
+        let row = <tokio_postgres::Transaction as tokio_postgres::GenericClient>::query_one(
+            self, &stmt, params,
+        )
+        .await?;
+        row.try_get(0).map_err(Error::from)
     }
 
     async fn query_opt(
@@ -190,7 +207,12 @@ impl<'a> Executor for deadpool_postgres::Transaction<'a> {
         query: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<Row>, Error> {
-        Executor::query_opt(self as &tokio_postgres::Transaction, query, params).await
+        let stmt = self.prepare_cached(query).await?;
+        let rows = <tokio_postgres::Transaction as tokio_postgres::GenericClient>::query(
+            self, &stmt, params,
+        )
+        .await?;
+        handle_query_opt(self as &tokio_postgres::Transaction, query, params, rows).await
     }
 }
 
@@ -245,29 +267,28 @@ impl<'a> Executor for tokio_postgres::Transaction<'a> {
 
 /// 为 `deadpool_postgres::Client` 实现 `Executor` trait
 ///
-/// `deadpool_postgres::Client` 通过 `Deref` 实现为 `tokio_postgres::Client`，
-/// 所以我们可以直接调用底层的方法。
+/// Always uses `prepare_cached` on the connection's `StatementCache` with no toggle,
+/// LRU capacity bound, or automatic `0A000` retry. Prefer [`crate::Connection`] or
+/// [`crate::PooledConnection`] when you need caching controls, bounded LRU eviction,
+/// or automatic recovery after DDL.
 #[async_trait]
 impl Executor for deadpool_postgres::Client {
     async fn execute(&self, query: &str, params: &[&(dyn ToSql + Sync)]) -> Result<u64, Error> {
-        // deadpool_postgres::Client 通过 Deref 实现为 tokio_postgres::Client
-        // 所以我们可以直接调用 prepare 和 execute
-        let stmt = self.prepare(query).await?;
-        // 使用完全限定的方法调用避免递归
+        let stmt = self.prepare_cached(query).await?;
         <tokio_postgres::Client as tokio_postgres::GenericClient>::execute(self, &stmt, params)
             .await
             .map_err(Error::from)
     }
 
     async fn query_one(&self, query: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Row, Error> {
-        let stmt = self.prepare(query).await?;
+        let stmt = self.prepare_cached(query).await?;
         <tokio_postgres::Client as tokio_postgres::GenericClient>::query_one(self, &stmt, params)
             .await
             .map_err(Error::from)
     }
 
     async fn query(&self, query: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>, Error> {
-        let stmt = self.prepare(query).await?;
+        let stmt = self.prepare_cached(query).await?;
         <tokio_postgres::Client as tokio_postgres::GenericClient>::query(self, &stmt, params)
             .await
             .map_err(Error::from)
@@ -277,7 +298,7 @@ impl Executor for deadpool_postgres::Client {
     where
         T: for<'r> FromSql<'r>,
     {
-        let stmt = self.prepare(query).await?;
+        let stmt = self.prepare_cached(query).await?;
         let row = <tokio_postgres::Client as tokio_postgres::GenericClient>::query_one(
             self, &stmt, params,
         )
@@ -290,7 +311,7 @@ impl Executor for deadpool_postgres::Client {
         query: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<Row>, Error> {
-        let stmt = self.prepare(query).await?;
+        let stmt = self.prepare_cached(query).await?;
         let rows =
             <tokio_postgres::Client as tokio_postgres::GenericClient>::query(self, &stmt, params)
                 .await?;
