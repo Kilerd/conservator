@@ -19,10 +19,10 @@ use tokio_postgres::{NoTls, Row, Socket, types::FromSql, types::ToSql};
 /// SSL/TLS mode parsed from a PostgreSQL connection URL (`?sslmode=...`).
 ///
 /// Semantics are aligned with PostgreSQL's `libpq`, except that omitting `sslmode` (without
-/// `sslrootcert=system`) always uses plaintext (`NoTls`) so enabling the `tls-rustls` Cargo
-/// feature is strictly additive and does not alter existing connections.
+/// `sslrootcert=system`) always uses plaintext (`NoTls`) so enabling the `tls-rustls` (or
+/// `tls-rustls-ring`) Cargo feature is strictly additive and does not alter existing connections.
 ///
-/// | `sslmode` | `libpq` behavior | `conservator` (`tls-rustls` enabled) | `conservator` (default features) |
+/// | `sslmode` | `libpq` behavior | `conservator` (`tls-rustls` / `tls-rustls-ring` enabled) | `conservator` (default features) |
 /// |---|---|---|---|
 /// | *(omitted)* | `prefer` (`verify-full` if `sslrootcert=system`) | Plaintext (`NoTls`, purely additive), or `verify-full` if `sslrootcert=system` | Plaintext (`NoTls`), or `Err(Error::Tls)` if `sslrootcert=system` |
 /// | `disable` | Plaintext only | Plaintext (`NoTls`) | Plaintext (`NoTls`) |
@@ -1329,7 +1329,7 @@ impl PooledConnection {
     ///
     /// # TLS behavior (compared with `libpq`)
     ///
-    /// | `sslmode` | `libpq` | `conservator` (`tls-rustls`) | `conservator` (default) |
+    /// | `sslmode` | `libpq` | `conservator` (`tls-rustls` / `tls-rustls-ring`) | `conservator` (default) |
     /// |---|---|---|---|
     /// | *(omitted)* | `prefer` (`verify-full` if `sslrootcert=system`) | Plaintext (`NoTls`), or `verify-full` if `sslrootcert=system` | Plaintext (`NoTls`), or `Err(Error::Tls)` if `sslrootcert=system` |
     /// | `disable` | Plaintext | Plaintext (`NoTls`); rejects `sslrootcert=system` | Plaintext (`NoTls`); rejects `sslrootcert=system` |
@@ -1412,14 +1412,14 @@ impl PooledConnection {
     /// Create a connection pool from a `deadpool_postgres::Config`.
     ///
     /// Respects `config.ssl_mode`:
-    /// - `None` and `Some(SslMode::Disable)` always use `NoTls` (enabling `tls-rustls` is purely
+    /// - `None` and `Some(SslMode::Disable)` always use `NoTls` (enabling a TLS feature is purely
     ///   additive when `ssl_mode` is omitted).
-    /// - With `tls-rustls` enabled, `Some(SslMode::Prefer)` and `Some(SslMode::Require)` use
+    /// - With `tls-rustls` or `tls-rustls-ring` enabled, `Some(SslMode::Prefer)` and `Some(SslMode::Require)` use
     ///   `rustls` without certificate verification (matching `libpq`). Because
     ///   `deadpool_postgres::SslMode` has no `VerifyCa`/`VerifyFull` variants, use
     ///   [`Self::from_url`] (with `sslmode=verify-full`) or [`Self::from_config_with_tls`] for
     ///   verified TLS in production.
-    /// - Without `tls-rustls`, `None`, `Disable`, and `Prefer` use `NoTls`, while `Require`
+    /// - Without a TLS feature, `None`, `Disable`, and `Prefer` use `NoTls`, while `Require`
     ///   returns [`Error::Tls`].
     ///
     /// # Example

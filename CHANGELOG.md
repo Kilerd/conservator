@@ -129,8 +129,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Compile-time tests
 
 ### Changed
-- **Breaking (build) — `tls-rustls` default crypto provider switched to `aws-lc-rs`**: The `tls-rustls` feature now uses `aws-lc-rs` instead of `ring` as its `rustls` crypto provider. Building with `tls-rustls` now requires a C compiler on Linux/macOS and NASM on Windows (when prebuilt objects cannot be used). Environments without NASM or needing a minimal cross-compilation toolchain can switch to the opt-in `tls-rustls-ring` feature instead; enabling both `tls-rustls` and `tls-rustls-ring` simultaneously prefers `aws-lc-rs` via `ClientConfig::builder_with_provider`.
-
 - **Domain trait**: Now automatically implements `Selectable` and `sqlx::FromRow`
   - No longer requires separate `#[derive(FromRow)]`
   - `Domain` inherits from `Selectable`
