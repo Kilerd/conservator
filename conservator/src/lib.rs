@@ -132,17 +132,31 @@ pub trait Domain: Selectable {
 /// `#[derive(Domain)]` implements this trait when one field is marked `#[domain(owner)]`.
 /// The inherent `Entity::COLUMNS` constant is not reachable through a `D: Domain` bound, so this
 /// trait is how generic code (for example a repository that adds the owner predicate to every
-/// query) gets the owner column with its Rust type. Combine it with [`SoftDeleteDomain`] to also
-/// hide soft-deleted rows.
+/// query) gets the owner column with its Rust type, and the owner of a row value through
+/// [`Self::owner`]. Combine it with [`SoftDeleteDomain`] to also hide soft-deleted rows.
+///
+/// # What the trait does not do
+///
+/// - It only exposes the column and the value; nothing is filtered automatically. The derived
+///   [`Domain::find_by_pk`], [`Domain::fetch_one_by_pk`], [`Domain::fetch_all`],
+///   [`Domain::delete_by_pk`] and [`Domain::save`] ignore the owner.
+/// - [`Domain::save`] writes every non-primary-key column back, the owner column included, so it
+///   can move a row to another owner (and `D::update().set(D::OWNER_COLUMN, ..)` can too). Check
+///   [`Self::owner`] against the current owner before writing.
+/// - Keep the owner column `NOT NULL`. If the field is an `Option<T>`, `OWNER_COLUMN.eq(None)`
+///   renders `"owner" = $1` with a `NULL` parameter, which matches no row: rows without an owner
+///   are invisible to owner-scoped queries, not shared between owners.
 ///
 /// # Example
 ///
 /// ```
 /// use chrono::{DateTime, Utc};
-/// use conservator::{Domain, OwnedDomain, SelectBuilder, SoftDeleteDomain};
+/// use conservator::{
+///     Creatable, Domain, Error, InsertBuilder, OwnedDomain, SelectBuilder, SoftDeleteDomain,
+/// };
 /// use uuid::Uuid;
 ///
-/// #[derive(Debug, Domain)]
+/// #[derive(Debug, Domain, Creatable)]
 /// #[domain(table = "orders")]
 /// pub struct Order {
 ///     #[domain(primary_key)]
@@ -173,6 +187,26 @@ pub trait Domain: Selectable {
 ///      WHERE ((\"tenant_id\" = $1 AND \"deleted_at\" IS NULL) AND \"total_cents\" > $2)"
 /// );
 /// assert_eq!(query.values.len(), 2);
+///
+/// /// Insert `row` only if it belongs to the current owner.
+/// fn insert_owned<D>(current: &D::Owner, row: D) -> Result<InsertBuilder<D, D>, Error>
+/// where
+///     D: OwnedDomain + Creatable,
+///     D::Owner: PartialEq,
+/// {
+///     if row.owner() != current {
+///         return Err(Error::InvalidQuery("row belongs to another owner".to_string()));
+///     }
+///     Ok(row.insert::<D>()) // then e.g. `.returning_entity(&tx).await?`
+/// }
+///
+/// let current_tenant = Uuid::new_v4();
+/// let order = Order { id: 1, tenant_id: current_tenant, deleted_at: None, total_cents: 2_500 };
+/// assert_eq!(order.owner(), &current_tenant);
+/// assert!(insert_owned(&current_tenant, order).is_ok());
+///
+/// let foreign = Order { id: 2, tenant_id: Uuid::new_v4(), deleted_at: None, total_cents: 100 };
+/// assert!(insert_owned(&current_tenant, foreign).is_err());
 /// ```
 pub trait OwnedDomain: Domain {
     /// Rust type of the owner column (the type of the `#[domain(owner)]` field).
@@ -180,6 +214,9 @@ pub trait OwnedDomain: Domain {
 
     /// The owner column, equal to the matching field of the inherent `Entity::COLUMNS`.
     const OWNER_COLUMN: Field<Self::Owner>;
+
+    /// The owner of this row: the value of the `#[domain(owner)]` field.
+    fn owner(&self) -> &Self::Owner;
 }
 
 /// A [`Domain`] whose rows are soft-deleted: a nullable column is set instead of deleting the
@@ -187,9 +224,13 @@ pub trait OwnedDomain: Domain {
 ///
 /// `#[derive(Domain)]` implements this trait when one field is marked `#[domain(soft_delete)]`.
 /// That field must be written as `Option<T>` (typically `Option<DateTime<Utc>>` for a
-/// `deleted_at` column; a type alias of `Option<T>` is rejected), so generic code can always filter live rows with `D::SOFT_DELETE_COLUMN.is_null()`
-/// and soft-delete them with `D::update().set(D::SOFT_DELETE_COLUMN, Some(at))`. See
-/// [`OwnedDomain`] for an example.
+/// `deleted_at` column; a type alias of `Option<T>` is rejected), so generic code can always
+/// filter live rows with `D::SOFT_DELETE_COLUMN.is_null()` and soft-delete them with
+/// `D::update().set(D::SOFT_DELETE_COLUMN, Some(at))`. See [`OwnedDomain`] for an example.
+///
+/// As with [`OwnedDomain`], nothing is filtered automatically, and [`Domain::save`] writes the
+/// soft-delete column back like any other column: saving a value loaded before the row was
+/// soft-deleted restores the row.
 pub trait SoftDeleteDomain: Domain {
     /// Rust type of the soft-delete marker: the `T` of the `Option<T>` field.
     type DeletedAt: SqlType + 'static;
@@ -307,6 +348,34 @@ mod scoped_columns_test {
             archived.info(),
             FieldInfo::new("archived_by", "notes", false)
         );
+    }
+
+    fn owned_by_current<D: OwnedDomain>(row: &D, current: &D::Owner) -> bool
+    where
+        D::Owner: PartialEq,
+    {
+        row.owner() == current
+    }
+
+    #[test]
+    fn owner_accessor_returns_the_owner_field() {
+        let tenant = Uuid::new_v4();
+        let order = Order {
+            id: 1,
+            tenant_id: tenant,
+            deleted_at: None,
+            total_cents: 10,
+        };
+        assert_eq!(order.owner(), &tenant);
+        assert!(owned_by_current(&order, &tenant));
+        assert!(!owned_by_current(&order, &Uuid::nil()));
+
+        // Owner on the primary key
+        let row = Tenant {
+            id: tenant,
+            name: "acme".to_string(),
+        };
+        assert_eq!(OwnedDomain::owner(&row), &tenant);
     }
 
     #[test]

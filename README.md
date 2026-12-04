@@ -143,8 +143,8 @@ The `#[derive(Domain)]` macro automatically generates:
 `User::COLUMNS` is an inherent constant, so generic code bounded by `D: Domain` cannot see it.
 Mark the column that scopes rows to an owner with `#[domain(owner)]` and a nullable soft-delete
 column with `#[domain(soft_delete)]`; the derive then implements `OwnedDomain`
-(`D::Owner`, `D::OWNER_COLUMN`) and `SoftDeleteDomain` (`D::DeletedAt`, `D::SOFT_DELETE_COLUMN`),
-and generic code can build scoped queries through the traits alone:
+(`D::Owner`, `D::OWNER_COLUMN`, `row.owner()`) and `SoftDeleteDomain` (`D::DeletedAt`,
+`D::SOFT_DELETE_COLUMN`), and generic code can build scoped queries through the traits alone:
 
 ```rust
 use chrono::{DateTime, Utc};
@@ -174,13 +174,32 @@ where
 
 // SELECT ... FROM orders WHERE ("tenant_id" = $1 AND "deleted_at" IS NULL)
 let live_orders = scoped::<Order>(tenant_id).all(&pool).await?;
+
+// Check the owner of a row value before writing it (insert / save)
+fn belongs_to<D: OwnedDomain>(row: &D, current: &D::Owner) -> bool
+where
+    D::Owner: PartialEq,
+{
+    row.owner() == current
+}
 ```
 
-Rules: at most one `owner` and one `soft_delete` field per entity, not on the same field; the owner
-column may be the primary key; the soft-delete field must be written as `Option<T>` (any other
-type, including a type alias, is a compile error) and cannot be the primary key. Entities without these attributes do not implement
-the traits, so passing them to such generic code fails to compile. The existing
-`find_by_pk` / `fetch_all` / `delete_by_pk` / `save` methods do not add these filters.
+Rules:
+
+- At most one `owner` and one `soft_delete` field per entity, and not on the same field.
+- The owner column may be the primary key. Keep it `NOT NULL`: with an `Option<T>` owner,
+  `OWNER_COLUMN.eq(None)` matches no row, so rows without an owner are invisible to scoped
+  queries rather than shared.
+- The soft-delete field must be written as `Option<T>` (any other type, including a type alias,
+  is a compile error) and cannot be the primary key.
+- Entities without these attributes do not implement the traits, so passing them to such generic
+  code fails to compile.
+
+Nothing is filtered automatically: `find_by_pk` / `fetch_one_by_pk` / `fetch_all` /
+`delete_by_pk` / `save` do not add these filters. `save()` writes every non-primary-key column
+back, including the owner and soft-delete columns, so it can move a row to another owner or
+restore a soft-deleted row (as can `update().set(OWNER_COLUMN, ..)`); check `row.owner()` before
+writing, and don't expose these methods directly from a scoped repository.
 
 ### Auto-generated Methods
 

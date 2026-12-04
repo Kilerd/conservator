@@ -1,0 +1,5 @@
+error: the primary key cannot be the #[domain(soft_delete)] column
+ --> tests/fail/domain_soft_delete_primary_key.rs:8:9
+  |
+8 |     pub id: Option<i32>,
+  |         ^^

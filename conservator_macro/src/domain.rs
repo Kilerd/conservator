@@ -232,6 +232,10 @@ pub(crate) fn handler(
 
                 const OWNER_COLUMN: ::conservator::Field<#field_ty> =
                     ::conservator::Field::new(#field_name, #table_name, #is_pk);
+
+                fn owner(&self) -> &Self::Owner {
+                    &self.#field_ident
+                }
             }
         }
     });

@@ -1,0 +1,5 @@
+error: a field cannot be both #[domain(owner)] and #[domain(soft_delete)]
+  --> tests/fail/domain_owner_and_soft_delete_same_field.rs:10:9
+   |
+10 |     pub owner_id: Option<i64>,
+   |         ^^^^^^^^
