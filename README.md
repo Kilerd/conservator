@@ -127,6 +127,34 @@ assert_eq!(pool.recycling_method(), Some(&RecyclingMethod::Verified));
 - `RecyclingMethod::Clean` runs session-level statements (`RESET ALL`, `pg_advisory_unlock_all()`, `DISCARD TEMP`, ...) on every checkout; do not use it behind a transaction-pooling proxy (see [Using with PgBouncer](#using-with-pgbouncer-transaction-pooling)).
 - A `RecyclingMethod::Custom` query must not contain `DISCARD ALL` or `DEALLOCATE`: they drop the server-side prepared statements while the statement cache still holds them, so later cache hits fail with `prepared statement ... does not exist` (SQLSTATE `26000`, not retried automatically).
 
+#### Discarding a Connection
+
+A `Connection` you drop goes back to the pool for the next `get()`. When its session must not be reused, call `conn.discard()` instead. It takes the connection out of the pool for good:
+
+- **The pool slot is free at once** and the connection is never handed out again: `status().size` drops by one, and a later `get()` opens a fresh connection.
+- **The session ends only once no reply is pending on it.** With nothing in flight it is closed right away, and PostgreSQL rolls back any transaction still open on it. If a statement is still awaiting its reply, such as a `COMMIT` whose wait you abandoned, the socket stays open in the background until that reply arrives or the connection fails, and the server completes the statement normally: **a `COMMIT` that timed out may still be applied**. Report its outcome as unknown, never as rolled back.
+- Until such a session ends, the process may hold more server connections than `max_size`; leave headroom in the server's connection budget.
+- A `Transaction` borrows the connection, so finish it (commit, roll back, drop, or drop its `commit()` future, as below) before calling `discard`; the compiler rejects the other order.
+
+The typical case is a `COMMIT` that gets no reply within your deadline: its outcome is unknown and the server may still be working on it, so the session must not be handed to the next caller.
+
+```rust
+use std::time::Duration;
+
+let mut conn = pool.get().await?;
+let tx = conn.begin().await?;
+// ... statements on `tx` ...
+let outcome = tokio::time::timeout(Duration::from_secs(5), tx.commit()).await;
+match outcome {
+    Ok(committed) => committed?,
+    Err(_elapsed) => {
+        // The COMMIT may still be applied: never reuse this session, and report the
+        // outcome as unknown (not as rolled back) to the caller.
+        conn.discard();
+    }
+}
+```
+
 #### Prepared Statement Caching
 
 Pooled connections and transactions automatically reuse prepared statements via `deadpool-postgres`'s per-connection `StatementCache` (`prepare_cached`), avoiding repeated `Parse + Describe` round trips for identical queries.

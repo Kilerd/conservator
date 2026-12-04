@@ -88,6 +88,22 @@ pool.recycling_method();  // Some(&RecyclingMethod::Verified); None only for Poo
 pool.manager_config();    // Some(&ManagerConfig)
 // Don't use RecyclingMethod::Clean behind PgBouncer transaction pooling (it runs RESET ALL etc.).
 // RecyclingMethod::Custom must not contain DISCARD ALL / DEALLOCATE (breaks the statement cache: 26000).
+
+// Take a connection out of the pool for good instead of returning it (e.g. a COMMIT with no reply
+// in time). The pool slot is free at once (status().size drops by 1; a later get() opens a new
+// connection). The session ends only once no reply is pending: with nothing in flight it closes
+// right away (open transaction rolled back); with a statement still awaiting its reply, the socket
+// stays open in the background until that reply arrives and the server completes the statement,
+// so a timed-out COMMIT MAY STILL BE APPLIED (outcome unknown, never "rolled back"), and the
+// process may briefly hold more server connections than max_size. Finish any Transaction first
+// (it borrows the connection). Dropping a Connection still returns it to the pool.
+let mut conn = pool.get().await?;
+let tx = conn.begin().await?;
+let outcome = tokio::time::timeout(Duration::from_secs(5), tx.commit()).await;
+match outcome {
+    Ok(committed) => committed?,
+    Err(_) => conn.discard(),
+}
 ```
 
 ### 3. Basic CRUD Operations
