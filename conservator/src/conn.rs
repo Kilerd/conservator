@@ -2035,6 +2035,48 @@ impl Connection {
     pub fn client_mut(&mut self) -> &mut deadpool_postgres::Client {
         &mut self.client
     }
+
+    /// Close this connection instead of returning it to the pool.
+    ///
+    /// A dropped [`Connection`] goes back to the pool and is handed to the next caller of
+    /// [`PooledConnection::get`]. `discard` takes it out of the pool for good
+    /// (`deadpool::managed::Object::take`) and drops it, which ends the session: PostgreSQL
+    /// rolls back any transaction still open on it. The pool's `status().size` drops by one,
+    /// so the slot is free at once, and a later `get()` opens a new connection when needed.
+    ///
+    /// Use it when the session's state can no longer be trusted, so that it must not be
+    /// reused: for example a `COMMIT` that got no reply in time. Its outcome is unknown, and
+    /// the server may still be working on it; the next caller would otherwise wait on that
+    /// work, or inherit a session in an unknown state.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    ///
+    /// use conservator::{Error, PooledConnection};
+    ///
+    /// # async fn example(pool: &PooledConnection) -> Result<(), Error> {
+    /// let mut conn = pool.get().await?;
+    /// let tx = conn.begin().await?;
+    /// // ... statements on `tx` ...
+    /// let outcome = tokio::time::timeout(Duration::from_secs(5), tx.commit()).await;
+    /// match outcome {
+    ///     Ok(committed) => committed?,
+    ///     Err(_elapsed) => {
+    ///         // No reply to COMMIT: it may or may not have been applied. Close the session
+    ///         // rather than give it to the next caller, and report the outcome as unknown.
+    ///         conn.discard();
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn discard(self) {
+        // The per-connection statement cache tracker holds only a weak reference to this
+        // client's cache, and the pool registry prunes it once the client is gone.
+        drop(deadpool_postgres::Object::take(self.client));
+    }
 }
 
 /// 数据库事务
