@@ -18,18 +18,18 @@ use tokio_postgres::{NoTls, Row, Socket, types::FromSql, types::ToSql};
 
 /// SSL/TLS mode parsed from a PostgreSQL connection URL (`?sslmode=...`).
 ///
-/// Semantics are aligned with PostgreSQL's `libpq`, except that omitting `sslmode` always uses
-/// plaintext (`NoTls`) so enabling the `tls-rustls` Cargo feature is strictly additive and does
-/// not alter existing connections.
+/// Semantics are aligned with PostgreSQL's `libpq`, except that omitting `sslmode` (without
+/// `sslrootcert=system`) always uses plaintext (`NoTls`) so enabling the `tls-rustls` Cargo
+/// feature is strictly additive and does not alter existing connections.
 ///
 /// | `sslmode` | `libpq` behavior | `conservator` (`tls-rustls` enabled) | `conservator` (default features) |
 /// |---|---|---|---|
-/// | *(omitted)* | `prefer` (try TLS, no verify, fallback to plaintext) | Plaintext (`NoTls`, purely additive) | Plaintext (`NoTls`) |
+/// | *(omitted)* | `prefer` (`verify-full` if `sslrootcert=system`) | Plaintext (`NoTls`, purely additive), or `verify-full` if `sslrootcert=system` | Plaintext (`NoTls`), or `Err(Error::Tls)` if `sslrootcert=system` |
 /// | `disable` | Plaintext only | Plaintext (`NoTls`) | Plaintext (`NoTls`) |
 /// | `prefer` | Try TLS (no cert check); fallback to plaintext if server declines | Try TLS (no cert check); fallback to plaintext on server `'N'` | Plaintext (`NoTls`) |
-/// | `require` | Require TLS (no cert check; acts as `verify-ca` when `sslrootcert` is set) | Require TLS (no cert check; acts as `verify-ca` when `sslrootcert` is set) | `Err(Error::Tls)` |
-/// | `verify-ca` | Require TLS; verify certificate chain against CA (no hostname check) | Require TLS; verify cert chain against `sslrootcert` or `webpki-roots` (no hostname check) | `Err(Error::Tls)` |
-/// | `verify-full` | Require TLS; verify certificate chain and hostname | Require TLS; verify cert chain and hostname against `sslrootcert` or `webpki-roots` | `Err(Error::Tls)` |
+/// | `require` | Require TLS (no cert check; acts as `verify-ca` when `sslrootcert` is set) | Require TLS (no cert check; acts as `verify-ca` when PEM `sslrootcert` is set; rejects `sslrootcert=system`) | `Err(Error::Tls)` |
+/// | `verify-ca` | Require TLS; verify certificate chain against CA (no hostname check) | Require TLS; verify cert chain against explicit PEM `sslrootcert` (no hostname check; missing `sslrootcert` returns `Err(Error::UrlParse)`) | `Err(Error::Tls)` (or `UrlParse` if `sslrootcert` omitted) |
+/// | `verify-full` | Require TLS; verify certificate chain and hostname | Require TLS; verify cert chain and hostname against `sslrootcert` or bundled `webpki-roots` (`sslrootcert=system` also maps to `webpki-roots`) | `Err(Error::Tls)` |
 ///
 /// **Production recommendation:** Always use `sslmode=verify-full` (with `sslrootcert=/path/to/ca.pem`
 /// for private CAs) in production to protect against man-in-the-middle attacks.
@@ -43,14 +43,19 @@ pub enum SslMode {
     Prefer,
     /// Require TLS encryption without certificate verification (`sslmode=require`).
     ///
-    /// Matching `libpq`, if `sslrootcert` is also provided in the URL, certificate chain
-    /// verification (`verify-ca`) is enforced.
+    /// Matching `libpq`, if a PEM file `sslrootcert` is also provided in the URL, certificate
+    /// chain verification (`verify-ca`) is enforced (`sslrootcert=system` is rejected and
+    /// requires `sslmode=verify-full`).
     Require,
-    /// Require TLS and verify the server certificate chain against `sslrootcert` (or bundled
-    /// `webpki-roots` when omitted), without verifying the server hostname (`sslmode=verify-ca`).
+    /// Require TLS and verify the server certificate chain against an explicit PEM `sslrootcert`
+    /// file, without verifying the server hostname (`sslmode=verify-ca`).
+    ///
+    /// Omitting `sslrootcert` or passing `sslrootcert=system` returns [`Error::UrlParse`] so
+    /// public CAs are never trusted without hostname verification.
     VerifyCa,
     /// Require TLS with full certificate chain and hostname verification against `sslrootcert`
-    /// (or bundled `webpki-roots` when omitted) (`sslmode=verify-full`).
+    /// (or bundled Mozilla `webpki-roots` when omitted or set to `sslrootcert=system`)
+    /// (`sslmode=verify-full`).
     ///
     /// Recommended for production deployments.
     VerifyFull,
@@ -69,6 +74,16 @@ impl SslMode {
                 "unsupported sslmode '{}': expected one of disable, prefer, require, verify-ca, verify-full",
                 other
             ))),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Disable => "disable",
+            Self::Prefer => "prefer",
+            Self::Require => "require",
+            Self::VerifyCa => "verify-ca",
+            Self::VerifyFull => "verify-full",
         }
     }
 }
@@ -272,9 +287,9 @@ fn build_rustls_no_verify_connector() -> Result<tokio_postgres_rustls::MakeRustl
 
 #[cfg(feature = "tls-rustls")]
 fn build_rustls_verify_ca_connector(
-    ssl_root_cert: Option<&Path>,
+    ssl_root_cert: &Path,
 ) -> Result<tokio_postgres_rustls::MakeRustlsConnect, Error> {
-    let root_store = load_root_cert_store(ssl_root_cert)?;
+    let root_store = load_root_cert_store(Some(ssl_root_cert))?;
     let provider = default_rustls_provider();
     let webpki_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
         Arc::new(root_store),
@@ -312,9 +327,11 @@ fn build_rustls_verify_full_connector(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SslRootCert {
-    /// `sslrootcert=system` — mapped to bundled Mozilla `webpki-roots` (same CA store as
-    /// omitting `sslrootcert` under `verify-ca`/`verify-full`, and enabling CA verification
-    /// against `webpki-roots` under `sslmode=require`).
+    /// `sslrootcert=system` — mapped to bundled Mozilla `webpki-roots`.
+    ///
+    /// Matching `libpq`, requires (and defaults omitted `sslmode` to) `sslmode=verify-full`;
+    /// weaker modes (`disable`, `prefer`, `require`, `verify-ca`) are rejected with
+    /// [`Error::UrlParse`].
     System,
     /// Explicit PEM file path.
     Path(PathBuf),
@@ -353,6 +370,7 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
 
     let mut parsed_ssl_mode: Option<SslMode> = None;
     let mut ssl_root_cert: Option<SslRootCert> = None;
+    let mut ssl_negotiation_direct = false;
 
     for (key, value) in parsed_url.query_pairs() {
         match key.as_ref() {
@@ -367,19 +385,22 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
                 }
                 if value.eq_ignore_ascii_case("system") {
                     // Mapped to bundled Mozilla `webpki-roots` (unlike libpq, which reads the OS
-                    // trust store). Identical to omitting `sslrootcert` under `verify-ca` /
-                    // `verify-full`, and enforces `webpki-roots` CA checks under `require`.
+                    // trust store). Matching libpq, requires (and defaults omitted sslmode to)
+                    // `sslmode=verify-full`.
                     ssl_root_cert = Some(SslRootCert::System);
                 } else {
                     ssl_root_cert = Some(SslRootCert::Path(PathBuf::from(value.as_ref())));
                 }
             }
             "sslnegotiation" => match value.to_ascii_lowercase().as_str() {
-                "postgres" | "direct" => {
-                    // `postgres` is tokio-postgres's default SSLRequest handshake.
+                "postgres" => {
+                    ssl_negotiation_direct = false;
+                }
+                "direct" => {
                     // `direct` (PostgreSQL 17 ALPN direct TLS) is not exposed by
                     // deadpool-postgres/tokio-postgres, so we fall back to standard SSLRequest
                     // negotiation without weakening TLS certificate verification.
+                    ssl_negotiation_direct = true;
                 }
                 other => {
                     return Err(Error::UrlParse(format!(
@@ -440,11 +461,65 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
         }
     }
 
+    // Matching libpq 16+, `sslrootcert=system` defaults omitted `sslmode` to `verify-full`,
+    // so deadpool/tokio-postgres must require TLS rather than falling back to plaintext.
+    if parsed_ssl_mode.is_none() && ssl_root_cert == Some(SslRootCert::System) {
+        config.ssl_mode = Some(deadpool_postgres::SslMode::Require);
+    }
+
+    // Matching libpq 17+, `sslnegotiation=direct` is only valid with required-TLS modes
+    // (`require`, `verify-ca`, `verify-full`, or omitted `sslmode` upgraded by `sslrootcert=system`).
+    if ssl_negotiation_direct {
+        let effective_mode = match (parsed_ssl_mode, &ssl_root_cert) {
+            (None, Some(SslRootCert::System)) => Some(SslMode::VerifyFull),
+            (mode, _) => mode,
+        };
+        match effective_mode {
+            Some(SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull) => {}
+            Some(weak) => {
+                return Err(Error::UrlParse(format!(
+                    "sslnegotiation=direct may not be used with sslmode={} \
+                     (requires require, verify-ca, or verify-full)",
+                    weak.as_str()
+                )));
+            }
+            None => {
+                return Err(Error::UrlParse(
+                    "sslnegotiation=direct requires sslmode=require, verify-ca, or verify-full"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
     Ok(ParsedUrlConfig {
         config,
         ssl_mode: parsed_ssl_mode,
         ssl_root_cert,
     })
+}
+
+/// Validate `sslmode` + `sslrootcert` combinations consistently across feature configurations.
+fn validate_ssl_mode_and_root_cert(
+    ssl_mode: Option<SslMode>,
+    ssl_root_cert: Option<&SslRootCert>,
+) -> Result<(Option<SslMode>, Option<&PathBuf>), Error> {
+    match (ssl_mode, ssl_root_cert) {
+        (None | Some(SslMode::VerifyFull), Some(SslRootCert::System)) => {
+            Ok((Some(SslMode::VerifyFull), None))
+        }
+        (Some(weak), Some(SslRootCert::System)) => Err(Error::UrlParse(format!(
+            "weak sslmode \"{}\" may not be used with sslrootcert=system (use verify-full)",
+            weak.as_str()
+        ))),
+        (Some(SslMode::VerifyCa), None) => Err(Error::UrlParse(
+            "sslmode=verify-ca requires an explicit sslrootcert PEM file path \
+             (or use sslmode=verify-full to verify against bundled webpki-roots)"
+                .to_string(),
+        )),
+        (mode, Some(SslRootCert::Path(path))) => Ok((mode, Some(path))),
+        (mode, None) => Ok((mode, None)),
+    }
 }
 
 /// Default per-connection maximum number of cached prepared statements.
@@ -741,14 +816,18 @@ impl PooledConnection {
     ///
     /// Supports query parameters:
     /// - `sslmode`: `disable`, `prefer`, `require`, `verify-ca`, or `verify-full`
-    /// - `sslrootcert`: path to a PEM CA certificate bundle, or `system` (used by `verify-ca`,
-    ///   `verify-full`, and `require`; `sslrootcert=system` maps to the bundled Mozilla
-    ///   `webpki-roots` CA set — identical to omitting `sslrootcert` for `verify-ca`/`verify-full`
-    ///   and enabling `webpki-roots` CA checks for `require`, rather than reading the OS trust
-    ///   store as `libpq` does)
+    /// - `sslrootcert`: path to a PEM CA certificate bundle, or `system`:
+    ///   - `sslrootcert=system` maps to the bundled Mozilla `webpki-roots` CA set (rather than
+    ///     reading the OS trust store as `libpq` does) and, matching `libpq`, requires (and
+    ///     defaults an omitted `sslmode` to) `sslmode=verify-full`; weaker modes (`disable`,
+    ///     `prefer`, `require`, `verify-ca`) return [`Error::UrlParse`].
+    ///   - `sslmode=verify-ca` requires an explicit PEM file path via `sslrootcert` (omitting it
+    ///     returns [`Error::UrlParse`] so public CAs are never trusted without hostname checks).
     /// - `sslnegotiation`: `postgres` or `direct` (`direct` is accepted for compatibility with
-    ///   hosted PostgreSQL URIs and falls back to standard PostgreSQL `SSLRequest` negotiation
-    ///   without weakening TLS verification; any other value returns [`Error::UrlParse`])
+    ///   hosted PostgreSQL URIs when paired with `require`, `verify-ca`, or `verify-full` and
+    ///   falls back to standard PostgreSQL `SSLRequest` negotiation without weakening TLS
+    ///   verification; pairing `direct` with `disable`, `prefer`, or omitted `sslmode` returns
+    ///   [`Error::UrlParse`], matching `libpq`)
     /// - `channel_binding`: `disable`, `prefer`, or `require` (mapped to
     ///   `deadpool_postgres::Config::channel_binding`)
     /// - `application_name`: PostgreSQL session application name
@@ -763,12 +842,12 @@ impl PooledConnection {
     ///
     /// | `sslmode` | `libpq` | `conservator` (`tls-rustls`) | `conservator` (default) |
     /// |---|---|---|---|
-    /// | *(omitted)* | `prefer` | Plaintext (`NoTls`, purely additive) | Plaintext (`NoTls`) |
-    /// | `disable` | Plaintext | Plaintext (`NoTls`) | Plaintext (`NoTls`) |
-    /// | `prefer` | TLS (no verify), fallback to plaintext | TLS (no verify), fallback on `'N'` | Plaintext (`NoTls`) |
-    /// | `require` | TLS (no verify); `verify-ca` if `sslrootcert` set | TLS (no verify); `verify-ca` if `sslrootcert` set | `Err(Error::Tls)` |
-    /// | `verify-ca` | TLS + CA chain check | TLS + CA chain check (`sslrootcert` or `webpki-roots`) | `Err(Error::Tls)` |
-    /// | `verify-full` | TLS + CA chain + hostname check | TLS + CA chain + hostname check (`sslrootcert` or `webpki-roots`) | `Err(Error::Tls)` |
+    /// | *(omitted)* | `prefer` (`verify-full` if `sslrootcert=system`) | Plaintext (`NoTls`), or `verify-full` if `sslrootcert=system` | Plaintext (`NoTls`), or `Err(Error::Tls)` if `sslrootcert=system` |
+    /// | `disable` | Plaintext | Plaintext (`NoTls`); rejects `sslrootcert=system` | Plaintext (`NoTls`); rejects `sslrootcert=system` |
+    /// | `prefer` | TLS (no verify), fallback to plaintext | TLS (no verify), fallback on `'N'`; rejects `sslrootcert=system` | Plaintext (`NoTls`); rejects `sslrootcert=system` |
+    /// | `require` | TLS (no verify); `verify-ca` if PEM `sslrootcert` set | TLS (no verify); `verify-ca` if PEM `sslrootcert` set; rejects `sslrootcert=system` | `Err(Error::Tls)` (`UrlParse` for `sslrootcert=system`) |
+    /// | `verify-ca` | TLS + CA chain check (`sslrootcert` required) | TLS + CA chain check (explicit PEM `sslrootcert` required) | `Err(Error::Tls)` (`UrlParse` if `sslrootcert` missing/`system`) |
+    /// | `verify-full` | TLS + CA chain + hostname check | TLS + CA chain + hostname check (PEM `sslrootcert` or bundled `webpki-roots` when omitted/`system`) | `Err(Error::Tls)` |
     ///
     /// **Production recommendation:** Always use `sslmode=verify-full` in production (adding
     /// `sslrootcert=/path/to/ca.pem` for private CAs). For client certificates (mTLS) or custom
@@ -801,9 +880,10 @@ impl PooledConnection {
     /// Parses host, port, credentials, database name, `sslmode`, `sslrootcert`, `sslnegotiation`,
     /// `channel_binding`, `application_name`, and `connect_timeout` from `url` and configures the
     /// pool with the provided `tls` connector. Certificate verification is controlled entirely by
-    /// `tls` (any `sslrootcert` parameter in `url` is accepted during parsing but not loaded
-    /// automatically by this method; unsupported parameters such as `sslcert`, `sslkey`,
-    /// `sslpassword`, `sslcrl`, `sslcrldir`, and `host` still return [`Error::UrlParse`]).
+    /// `tls` (so `sslrootcert` is accepted during URL parsing without enforcing `from_url`'s
+    /// `sslrootcert` + `sslmode` pairing rules; unsupported parameters such as `sslcert`,
+    /// `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`, `host`, and invalid `sslnegotiation` /
+    /// `channel_binding` values still return [`Error::UrlParse`]).
     ///
     /// When building a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider`
     /// so applications with multiple crypto providers in their dependency graph do not panic.
@@ -1022,7 +1102,8 @@ impl PooledConnection {
         ssl_mode: Option<SslMode>,
         ssl_root_cert: Option<&SslRootCert>,
     ) -> Result<Self, Error> {
-        match (ssl_mode, ssl_root_cert) {
+        let (effective_mode, pem_path) = validate_ssl_mode_and_root_cert(ssl_mode, ssl_root_cert)?;
+        match (effective_mode, pem_path) {
             (None, None) | (Some(SslMode::Disable), _) => Self::from_config_with_tls(config, NoTls),
             (None, Some(_)) => Err(Error::Tls(
                 "sslrootcert requires an explicit sslmode (require, verify-ca, or verify-full)"
@@ -1032,28 +1113,13 @@ impl PooledConnection {
                 let tls = build_rustls_no_verify_connector()?;
                 Self::from_config_with_tls(config, tls)
             }
-            (Some(SslMode::Require), Some(root_cert)) => {
-                let path = match root_cert {
-                    SslRootCert::System => None,
-                    SslRootCert::Path(p) => Some(p.as_path()),
-                };
-                let tls = build_rustls_verify_ca_connector(path)?;
+            (Some(SslMode::Require | SslMode::VerifyCa), Some(path)) => {
+                let tls = build_rustls_verify_ca_connector(path.as_path())?;
                 Self::from_config_with_tls(config, tls)
             }
-            (Some(SslMode::VerifyCa), root_cert) => {
-                let path = match root_cert {
-                    Some(SslRootCert::Path(p)) => Some(p.as_path()),
-                    Some(SslRootCert::System) | None => None,
-                };
-                let tls = build_rustls_verify_ca_connector(path)?;
-                Self::from_config_with_tls(config, tls)
-            }
-            (Some(SslMode::VerifyFull), root_cert) => {
-                let path = match root_cert {
-                    Some(SslRootCert::Path(p)) => Some(p.as_path()),
-                    Some(SslRootCert::System) | None => None,
-                };
-                let tls = build_rustls_verify_full_connector(path)?;
+            (Some(SslMode::VerifyCa), None) => unreachable!("validated above"),
+            (Some(SslMode::VerifyFull), path) => {
+                let tls = build_rustls_verify_full_connector(path.map(PathBuf::as_path))?;
                 Self::from_config_with_tls(config, tls)
             }
         }
@@ -1065,7 +1131,8 @@ impl PooledConnection {
         ssl_mode: Option<SslMode>,
         ssl_root_cert: Option<&SslRootCert>,
     ) -> Result<Self, Error> {
-        match (ssl_mode, ssl_root_cert) {
+        let (effective_mode, pem_path) = validate_ssl_mode_and_root_cert(ssl_mode, ssl_root_cert)?;
+        match (effective_mode, pem_path) {
             (None, None) | (Some(SslMode::Disable | SslMode::Prefer), _) => {
                 Self::from_config_with_tls(config, NoTls)
             }
@@ -1855,19 +1922,38 @@ mod tests {
             assert_eq!(parsed.ssl_root_cert, Some(SslRootCert::System));
         }
 
-        // sslnegotiation accepts postgres and direct (case-insensitive); rejects others
+        // sslnegotiation accepts postgres and direct (case-insensitive) with required-TLS modes;
+        // rejects unknown values and rejects `direct` paired with weak/omitted sslmode.
         for neg in ["postgres", "direct", "DIRECT"] {
             let url = format!(
                 "postgres://alice:secret@localhost:5432/app_db?sslmode=verify-full&sslnegotiation={neg}"
             );
             assert!(parse_url_to_config(&url).is_ok());
         }
+        // sslrootcert=system upgrades omitted sslmode to verify-full, so direct is valid there too
+        let sys_direct = parse_url_to_config(
+            "postgres://alice:secret@localhost:5432/app_db?sslrootcert=system&sslnegotiation=direct",
+        )
+        .unwrap();
+        assert_eq!(
+            sys_direct.config.ssl_mode,
+            Some(deadpool_postgres::SslMode::Require)
+        );
         assert!(matches!(
             parse_url_to_config(
                 "postgres://alice:secret@localhost:5432/app_db?sslnegotiation=bogus"
             ),
             Err(Error::UrlParse(_))
         ));
+        for weak_direct in [
+            "postgres://alice:secret@localhost:5432/app_db?sslnegotiation=direct",
+            "postgres://alice:secret@localhost:5432/app_db?sslmode=disable&sslnegotiation=direct",
+            "postgres://alice:secret@localhost:5432/app_db?sslmode=prefer&sslnegotiation=direct",
+        ] {
+            let err = parse_url_to_config(weak_direct)
+                .expect_err("sslnegotiation=direct must reject weak/omitted sslmode");
+            assert!(matches!(err, Error::UrlParse(_)));
+        }
 
         // channel_binding maps disable/prefer/require; rejects others
         for (val, expected) in [
@@ -1906,19 +1992,19 @@ mod tests {
         assert_eq!(ps_like.ssl_root_cert, Some(SslRootCert::System));
 
         // 2) require + channel_binding=require
-        let neon_like = parse_url_to_config(
+        let channel_binding_uri = parse_url_to_config(
             "postgresql://user:pass@ep-cool-host.us-east-2.example.com/appdb\
              ?sslmode=require&channel_binding=require",
         )
         .unwrap();
         assert_eq!(
-            neon_like.config.host.as_deref(),
+            channel_binding_uri.config.host.as_deref(),
             Some("ep-cool-host.us-east-2.example.com")
         );
-        assert_eq!(neon_like.config.dbname.as_deref(), Some("appdb"));
-        assert_eq!(neon_like.ssl_mode, Some(SslMode::Require));
+        assert_eq!(channel_binding_uri.config.dbname.as_deref(), Some("appdb"));
+        assert_eq!(channel_binding_uri.ssl_mode, Some(SslMode::Require));
         assert_eq!(
-            neon_like.config.channel_binding,
+            channel_binding_uri.config.channel_binding,
             Some(deadpool_postgres::ChannelBinding::Require)
         );
 
@@ -1958,11 +2044,30 @@ mod tests {
     }
 
     #[test]
-    fn test_from_url_sslrootcert_without_sslmode_returns_tls_error() {
+    fn test_from_url_sslrootcert_and_verify_ca_rules() {
+        // PEM sslrootcert without sslmode returns Error::Tls
         let err =
             PooledConnection::from_url("postgres://u:p@localhost:5432/db?sslrootcert=/tmp/ca.pem")
-                .expect_err("sslrootcert without sslmode must fail");
+                .expect_err("PEM sslrootcert without sslmode must fail");
         assert!(matches!(err, Error::Tls(_)));
+
+        // sslrootcert=system with any weak sslmode returns Error::UrlParse (matching libpq)
+        for weak in ["disable", "prefer", "require", "verify-ca"] {
+            let url = format!("postgres://u:p@localhost:5432/db?sslmode={weak}&sslrootcert=system");
+            let err = PooledConnection::from_url(&url)
+                .expect_err("sslrootcert=system must reject weak sslmode");
+            assert!(
+                matches!(err, Error::UrlParse(_)),
+                "expected UrlParse for sslmode={weak}&sslrootcert=system, got {err:?}"
+            );
+            assert!(err.to_string().contains("verify-full"));
+        }
+
+        // sslmode=verify-ca without explicit PEM sslrootcert returns Error::UrlParse
+        let verify_ca_no_cert =
+            PooledConnection::from_url("postgres://u:p@localhost:5432/db?sslmode=verify-ca")
+                .expect_err("sslmode=verify-ca without sslrootcert must fail with UrlParse");
+        assert!(matches!(verify_ca_no_cert, Error::UrlParse(_)));
     }
 
     #[test]
@@ -1993,11 +2098,18 @@ mod tests {
     #[cfg(not(feature = "tls-rustls"))]
     #[test]
     fn test_from_url_tls_modes_fail_without_tls_feature() {
-        for mode in ["require", "verify-ca", "verify-full"] {
-            let url = format!("postgres://u:p@localhost:5432/db?sslmode={mode}");
-            let err = PooledConnection::from_url(&url)
+        for url in [
+            "postgres://u:p@localhost:5432/db?sslmode=require",
+            "postgres://u:p@localhost:5432/db?sslmode=verify-ca&sslrootcert=/tmp/ca.pem",
+            "postgres://u:p@localhost:5432/db?sslmode=verify-full",
+            "postgres://u:p@localhost:5432/db?sslrootcert=system",
+        ] {
+            let err = PooledConnection::from_url(url)
                 .expect_err("expected TLS error when tls-rustls feature is disabled");
-            assert!(matches!(err, Error::Tls(_)));
+            assert!(
+                matches!(err, Error::Tls(_)),
+                "expected Error::Tls for {url}, got {err:?}"
+            );
         }
 
         let mut cfg = Config::new();
@@ -2012,13 +2124,19 @@ mod tests {
     #[cfg(feature = "tls-rustls")]
     #[test]
     fn test_from_url_tls_modes_and_sslrootcert_errors_with_tls_feature() {
-        for mode in ["require", "verify-ca", "verify-full"] {
+        for mode in ["require", "verify-full"] {
             let url = format!("postgres://u:p@localhost:5432/db?sslmode={mode}");
             assert!(
                 PooledConnection::from_url(&url).is_ok(),
                 "sslmode={mode} should construct pool with tls-rustls enabled"
             );
         }
+
+        // sslrootcert=system alone defaults to verify-full and constructs pool cleanly
+        assert!(
+            PooledConnection::from_url("postgres://u:p@localhost:5432/db?sslrootcert=system")
+                .is_ok()
+        );
 
         // Missing sslrootcert file fails at pool creation time for require/verify-ca/verify-full
         for mode in ["require", "verify-ca", "verify-full"] {
@@ -2042,12 +2160,6 @@ mod tests {
             PooledConnection::from_url(
                 "postgresql://user:pass@ep-cool-host.us-east-2.example.com/appdb\
                  ?sslmode=require&channel_binding=require"
-            )
-            .is_ok()
-        );
-        assert!(
-            PooledConnection::from_url(
-                "postgresql://user:pass@localhost:5432/db?sslmode=require&sslrootcert=system"
             )
             .is_ok()
         );

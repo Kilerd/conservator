@@ -273,6 +273,9 @@ mod rustls_tests {
             let cert_der = std::fs::read(&ca_der_path).unwrap();
 
             let init_script_path = init_dir.join("00-enable-ssl.sh");
+            // Configure SSL + SCRAM-SHA-256 so TLS connections support SCRAM-SHA-256-PLUS
+            // channel binding (`tls-server-end-point`), while plaintext connections still
+            // authenticate via SCRAM-SHA-256 (and fail if `channel_binding=require`).
             let init_script = "#!/bin/sh\n\
 set -e\n\
 cp /tls-certs/server.crt \"$PGDATA/server.crt\"\n\
@@ -280,7 +283,19 @@ cp /tls-certs/server.key \"$PGDATA/server.key\"\n\
 chmod 600 \"$PGDATA/server.key\"\n\
 echo \"ssl = on\" >> \"$PGDATA/postgresql.conf\"\n\
 echo \"ssl_cert_file = 'server.crt'\" >> \"$PGDATA/postgresql.conf\"\n\
-echo \"ssl_key_file = 'server.key'\" >> \"$PGDATA/postgresql.conf\"\n";
+echo \"ssl_key_file = 'server.key'\" >> \"$PGDATA/postgresql.conf\"\n\
+echo \"password_encryption = 'scram-sha-256'\" >> \"$PGDATA/postgresql.conf\"\n\
+PG_USER=\"${POSTGRES_USER:-postgres}\"\n\
+PG_DB=\"${POSTGRES_DB:-postgres}\"\n\
+psql -v ON_ERROR_STOP=1 --username \"$PG_USER\" --dbname \"$PG_DB\" <<SQL\n\
+SET password_encryption = 'scram-sha-256';\n\
+ALTER USER \"$PG_USER\" WITH PASSWORD 'postgres';\n\
+SQL\n\
+cat > \"$PGDATA/pg_hba.conf\" <<'HBA'\n\
+local     all all     trust\n\
+hostssl   all all all scram-sha-256\n\
+hostnossl all all all scram-sha-256\n\
+HBA\n";
             std::fs::write(&init_script_path, init_script).unwrap();
 
             #[cfg(unix)]
@@ -345,17 +360,26 @@ echo \"ssl_key_file = 'server.key'\" >> \"$PGDATA/postgresql.conf\"\n";
     #[tokio::test]
     async fn test_sslmode_require_verify_ca_and_verify_full_fail_on_plaintext_server() {
         let port = plain_postgres().get_host_port_ipv4(5432);
+        let ca_pem = tls_postgres().ca_pem_path.to_str().unwrap();
 
-        for mode in ["require", "verify-ca", "verify-full"] {
+        for (label, query) in [
+            ("require", "sslmode=require".to_string()),
+            (
+                "verify-ca",
+                format!("sslmode=verify-ca&sslrootcert={ca_pem}"),
+            ),
+            ("verify-full", "sslmode=verify-full".to_string()),
+            ("sslrootcert=system", "sslrootcert=system".to_string()),
+        ] {
             let url = format!(
-                "postgres://postgres:postgres@127.0.0.1:{port}/postgres?sslmode={mode}&connect_timeout=5"
+                "postgres://postgres:postgres@127.0.0.1:{port}/postgres?{query}&connect_timeout=5"
             );
             let pool = PooledConnection::from_url(&url).unwrap();
             let err = pool
                 .get()
                 .await
                 .expect_err("required TLS modes must fail against a server without TLS");
-            assert_tls_failure(&err, &format!("sslmode={mode} on plaintext server"));
+            assert_tls_failure(&err, &format!("{label} on plaintext server"));
         }
     }
 
@@ -455,19 +479,13 @@ echo \"ssl_key_file = 'server.key'\" >> \"$PGDATA/postgresql.conf\"\n";
             "sslmode=verify-ca with unrelated sslrootcert",
         );
 
-        //    verify-ca without sslrootcert (webpki-roots) rejects private-CA cert
+        //    verify-ca without explicit PEM sslrootcert is rejected fail-closed at parse/build time
         let url_verify_ca_default = format!(
             "postgres://postgres:postgres@localhost:{port}/postgres?sslmode=verify-ca&connect_timeout=5"
         );
-        let pool_verify_ca_default = PooledConnection::from_url(&url_verify_ca_default).unwrap();
-        let err_verify_ca_default = pool_verify_ca_default
-            .get()
-            .await
-            .expect_err("sslmode=verify-ca with default webpki roots must reject untrusted CA");
-        assert_tls_failure(
-            &err_verify_ca_default,
-            "sslmode=verify-ca with default webpki roots",
-        );
+        let err_verify_ca_default = PooledConnection::from_url(&url_verify_ca_default)
+            .expect_err("sslmode=verify-ca without sslrootcert must fail with UrlParse");
+        assert!(matches!(err_verify_ca_default, Error::UrlParse(_)));
 
         // 7. sslmode=verify-full without sslrootcert rejects private-CA / self-signed cert
         let url_verify_full_default = format!(
@@ -559,9 +577,21 @@ echo \"ssl_key_file = 'server.key'\" >> \"$PGDATA/postgresql.conf\"\n";
             "from_url_with_tls must accept sslrootcert=system & sslnegotiation=direct and connect over TLS"
         );
 
-        // 12. channel_binding URL parameter mapping (hosted PostgreSQL URI format):
-        //     - channel_binding=prefer negotiates TLS cleanly against the test container.
-        //     - channel_binding=require builds the pool cleanly without UrlParse rejection.
+        // 12. Real SCRAM-SHA-256-PLUS channel_binding handshake over TLS:
+        //     - sslmode=require&channel_binding=require completes a real TLS + tls-server-end-point
+        //       channel-binding handshake against PostgreSQL (ssl = true).
+        //     - sslmode=disable&channel_binding=require fails authentication because plaintext
+        //       cannot satisfy required channel binding.
+        let url_cb_require = format!(
+            "postgresql://postgres:postgres@localhost:{port}/postgres\
+             ?sslmode=require&channel_binding=require&connect_timeout=5"
+        );
+        let pool_cb_require = PooledConnection::from_url(&url_cb_require).unwrap();
+        assert!(
+            query_ssl_active(&pool_cb_require).await,
+            "sslmode=require&channel_binding=require must succeed over TLS with SCRAM-SHA-256-PLUS"
+        );
+
         let url_cb_prefer = format!(
             "postgresql://postgres:postgres@localhost:{port}/postgres\
              ?sslmode=require&channel_binding=prefer&connect_timeout=5"
@@ -572,13 +602,18 @@ echo \"ssl_key_file = 'server.key'\" >> \"$PGDATA/postgresql.conf\"\n";
             "sslmode=require&channel_binding=prefer must connect over TLS"
         );
 
-        let url_cb_require = format!(
+        let url_cb_disable_fail = format!(
             "postgresql://postgres:postgres@localhost:{port}/postgres\
-             ?sslmode=require&channel_binding=require&connect_timeout=5"
+             ?sslmode=disable&channel_binding=require&connect_timeout=5"
         );
+        let pool_cb_disable_fail = PooledConnection::from_url(&url_cb_disable_fail).unwrap();
+        let cb_err = pool_cb_disable_fail
+            .get()
+            .await
+            .expect_err("sslmode=disable&channel_binding=require must fail authentication");
         assert!(
-            PooledConnection::from_url(&url_cb_require).is_ok(),
-            "sslmode=require&channel_binding=require must construct pool cleanly"
+            matches!(cb_err, Error::Pool(_)),
+            "expected connection/auth error for channel_binding=require over plaintext, got: {cb_err:?}"
         );
     }
 }
