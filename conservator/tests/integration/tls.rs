@@ -93,7 +93,7 @@ async fn test_from_url_sslmode_disable_prefer_and_query_params() {
 #[cfg(feature = "tls-rustls")]
 mod rustls_tests {
     use super::*;
-    use conservator::MakeRustlsConnect;
+    use conservator::{Error, MakeRustlsConnect};
     use deadpool_postgres::Config;
     use std::path::PathBuf;
     use std::process::Command;
