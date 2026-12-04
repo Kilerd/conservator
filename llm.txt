@@ -69,6 +69,22 @@ let tls_pool = PooledConnection::from_url(
 // Custom TLS connector (e.g., mTLS):
 // PooledConnection::from_url_with_tls(url, custom_tls)?;
 // PooledConnection::from_config_with_tls(config, custom_tls)?;
+
+// Pool settings with a URL (defaults: max_size = 2 x logical CPUs, no timeouts, RecyclingMethod::Fast).
+// The URL is parsed/validated exactly like from_url.
+use deadpool_postgres::{ManagerConfig, PoolConfig, RecyclingMethod, Timeouts};
+let mut pool_config = PoolConfig::new(16);
+pool_config.timeouts = Timeouts { wait: Some(Duration::from_secs(5)), ..Timeouts::new() };
+let pool = PooledConnection::from_url_with_pool_config(
+    "postgres://user:pass@localhost:5432/db",
+    pool_config,
+    ManagerConfig { recycling_method: RecyclingMethod::Verified }, // ManagerConfig::default() = Fast
+)?;
+pool.max_size();          // 16 (live: follows pool().resize(n))
+pool.timeouts();          // deadpool_postgres::Timeouts
+pool.recycling_method();  // Some(&RecyclingMethod::Verified); None only for PooledConnection::from(pool)
+pool.manager_config();    // Some(&ManagerConfig)
+// Don't use RecyclingMethod::Clean behind PgBouncer transaction pooling (it runs RESET ALL etc.).
 ```
 
 ### 3. Basic CRUD Operations
@@ -541,8 +557,12 @@ match create_user.insert::<User>().execute(&pool).await {
 ### Issue: "Too many connections"
 **Solution**: Use connection pool with appropriate size:
 ```rust
-let config = PoolConfig::new(20);  // Max 20 connections
-let pool = PooledConnection::from_config("postgres://...", config).await?;
+let pool = PooledConnection::from_url_with_pool_config(
+    "postgres://...",
+    PoolConfig::new(20),        // Max 20 connections
+    ManagerConfig::default(),   // RecyclingMethod::Fast
+)?;
+assert_eq!(pool.max_size(), 20);
 ```
 
 ### Issue: Custom type not working
