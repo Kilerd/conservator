@@ -77,11 +77,15 @@ mod rustls_tests {
             std::fs::create_dir_all(&certs_dir).unwrap();
             std::fs::create_dir_all(&init_dir).unwrap();
 
+            let ca_key_path = certs_dir.join("ca.key");
+            let ca_crt_path = certs_dir.join("ca.crt");
+            let ca_der_path = certs_dir.join("ca.der");
             let key_path = certs_dir.join("server.key");
+            let csr_path = certs_dir.join("server.csr");
+            let ext_path = certs_dir.join("server.ext");
             let crt_path = certs_dir.join("server.crt");
-            let der_path = certs_dir.join("server.der");
 
-            let req_status = Command::new("openssl")
+            let ca_status = Command::new("openssl")
                 .args([
                     "req",
                     "-x509",
@@ -89,37 +93,85 @@ mod rustls_tests {
                     "rsa:2048",
                     "-nodes",
                     "-keyout",
-                    key_path.to_str().unwrap(),
+                    ca_key_path.to_str().unwrap(),
                     "-out",
-                    crt_path.to_str().unwrap(),
+                    ca_crt_path.to_str().unwrap(),
                     "-days",
                     "1",
                     "-subj",
-                    "/CN=localhost",
+                    "/CN=Conservator Test CA",
                     "-addext",
                     "basicConstraints=critical,CA:TRUE",
                     "-addext",
-                    "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                    "keyUsage=critical,keyCertSign,cRLSign",
                 ])
                 .status()
                 .expect("openssl must be installed to run TLS integration tests");
-            assert!(req_status.success(), "openssl req failed");
+            assert!(ca_status.success(), "openssl CA req failed");
 
             let der_status = Command::new("openssl")
                 .args([
                     "x509",
                     "-in",
-                    crt_path.to_str().unwrap(),
+                    ca_crt_path.to_str().unwrap(),
                     "-outform",
                     "DER",
                     "-out",
-                    der_path.to_str().unwrap(),
+                    ca_der_path.to_str().unwrap(),
                 ])
                 .status()
                 .expect("openssl x509 conversion failed");
-            assert!(der_status.success(), "openssl x509 failed");
+            assert!(der_status.success(), "openssl x509 DER conversion failed");
 
-            let cert_der = std::fs::read(&der_path).unwrap();
+            let csr_status = Command::new("openssl")
+                .args([
+                    "req",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    key_path.to_str().unwrap(),
+                    "-out",
+                    csr_path.to_str().unwrap(),
+                    "-subj",
+                    "/CN=localhost",
+                ])
+                .status()
+                .expect("openssl server csr failed");
+            assert!(csr_status.success(), "openssl server csr failed");
+
+            std::fs::write(
+                &ext_path,
+                "basicConstraints=critical,CA:FALSE\n\
+                 keyUsage=critical,digitalSignature,keyEncipherment\n\
+                 extendedKeyUsage=serverAuth\n\
+                 subjectAltName=DNS:localhost,IP:127.0.0.1\n",
+            )
+            .unwrap();
+
+            let sign_status = Command::new("openssl")
+                .args([
+                    "x509",
+                    "-req",
+                    "-in",
+                    csr_path.to_str().unwrap(),
+                    "-CA",
+                    ca_crt_path.to_str().unwrap(),
+                    "-CAkey",
+                    ca_key_path.to_str().unwrap(),
+                    "-CAcreateserial",
+                    "-out",
+                    crt_path.to_str().unwrap(),
+                    "-days",
+                    "1",
+                    "-extfile",
+                    ext_path.to_str().unwrap(),
+                ])
+                .status()
+                .expect("openssl x509 sign failed");
+            assert!(sign_status.success(), "openssl x509 sign failed");
+
+            let cert_der = std::fs::read(&ca_der_path).unwrap();
 
             let init_script_path = init_dir.join("00-enable-ssl.sh");
             let init_script = "#!/bin/sh\n\
@@ -171,6 +223,7 @@ echo \"ssl_key_file = 'server.key'\" >> \"$PGDATA/postgresql.conf\"\n";
         root_store
             .add(rustls::pki_types::CertificateDer::from(cert_der.to_vec()))
             .unwrap();
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let tls_config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

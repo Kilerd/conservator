@@ -64,6 +64,8 @@ fn build_default_rustls_connector() -> Result<tokio_postgres_rustls::MakeRustlsC
 
     let root_store =
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // tokio-postgres-rustls 0.13 already depends on ring; keep ring to avoid pulling aws-lc-rs.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls_config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
