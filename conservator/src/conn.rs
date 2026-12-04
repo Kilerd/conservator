@@ -352,7 +352,7 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
     }
 
     let mut parsed_ssl_mode: Option<SslMode> = None;
-    let mut ssl_root_cert: Option<PathBuf> = None;
+    let mut ssl_root_cert: Option<SslRootCert> = None;
 
     for (key, value) in parsed_url.query_pairs() {
         match key.as_ref() {
