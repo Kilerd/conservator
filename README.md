@@ -304,18 +304,46 @@ pub struct Item {
 
 ## Custom SQL with `#[sql]`
 
+`#[sql]` supports six actions: `fetch`, `find`, `fetch_all`, `exists`, `execute`, and `scalar`.
+
 ```rust
-use conservator::sql;
+use conservator::{TextEnum, sql};
+
+#[derive(Debug, Clone, PartialEq, TextEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum UserStatus {
+    Active,
+    Suspended,
+}
 
 impl UserService {
     #[sql(find)]
     pub async fn find_user(email: &str) -> Option<User> {
         "select * from users where email = :email"
     }
+
+    #[sql(execute)]
+    pub async fn set_status(id: i32, status: UserStatus) -> u64 {
+        "update users set status = :status where id = :id"
+    }
+
+    #[sql(scalar)]
+    pub async fn count_by_status(status: UserStatus) -> i64 {
+        "select count(*) from users where status = :status"
+    }
+
+    #[sql(scalar)]
+    pub async fn find_user_email(id: i32) -> Option<String> {
+        "select email from users where id = :id"
+    }
 }
 ```
 
-**Note:** Use named parameters `:email` instead of `$1`. This allows the SQL to be used directly in database tools.
+**Notes:**
+- Use named parameters (`:email`) instead of `$1`; repeated references reuse the same positional placeholder, prefix names like `:user` and `:user_id` do not collide, and PostgreSQL casts (`::type`), string literals, and comments are preserved.
+- `#[sql(execute)]` supports both `-> u64` (returns affected row count) and `-> ()`.
+- `#[sql(scalar)]` returns a single scalar value (`-> T` or `-> Option<T>`, where `Option<T>` maps both zero rows and SQL `NULL` to `None`).
+- `#[derive(TextEnum)]` implements `SqlType`, `tokio_postgres::types::ToSql`, and `FromSql`, so derived enums can be passed directly as parameters to `#[sql]` functions and `Executor` queries.
 
 ## Native Migration System
 

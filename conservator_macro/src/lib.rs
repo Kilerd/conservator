@@ -76,9 +76,13 @@ pub fn sql(args: TokenStream, input: TokenStream) -> TokenStream {
     }
 }
 
-/// Derive `SqlType` for enums stored as TEXT in PostgreSQL.
+/// Derive `SqlType`, `tokio_postgres::types::ToSql`, and `tokio_postgres::types::FromSql`
+/// for enums stored as TEXT in PostgreSQL.
 ///
-/// Supports `#[serde(rename = "...")]` to customize the string representation.
+/// Supports `#[serde(rename = "...")]` and `#[serde(rename_all = "...")]` to customize
+/// the string representation. Because `ToSql` and `FromSql` are also generated, derived
+/// enums can be passed directly as query parameters to `Executor` methods and `#[sql]`
+/// functions as well as read as scalar results.
 ///
 /// # Example
 /// ```ignore

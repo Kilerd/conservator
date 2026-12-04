@@ -37,12 +37,22 @@ enum EventType {
     CustomEvent,
 }
 
+fn assert_postgres_traits<
+    T: tokio_postgres::types::ToSql + for<'a> tokio_postgres::types::FromSql<'a>,
+>() {
+}
+
 fn main() {
-    // These should compile, verifying SqlType is implemented
+    // These should compile, verifying SqlType, ToSql, and FromSql are implemented
     use conservator::IntoValue;
 
     let _ = MessageType::Inbound.into_value();
     let _ = Status::ActiveUser.into_value();
     let _ = Priority::Low.into_value();
     let _ = EventType::UserCreated.into_value();
+
+    assert_postgres_traits::<MessageType>();
+    assert_postgres_traits::<Status>();
+    assert_postgres_traits::<Priority>();
+    assert_postgres_traits::<EventType>();
 }

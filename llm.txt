@@ -141,7 +141,38 @@ User::update()
 tx.commit().await?;
 ```
 
-### 8. Migrations
+### 8. Custom SQL (`#[sql]`) & `TextEnum`
+```rust
+use conservator::{TextEnum, sql};
+
+#[derive(Debug, Clone, PartialEq, TextEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Active,
+    Inactive,
+}
+
+// Actions: fetch (T), find (Option<T>), fetch_all (Vec<T>), exists (bool),
+// execute (u64 affected rows, or ()), scalar (T or Option<T>)
+#[sql(execute)]
+pub async fn set_status(id: i32, status: Status) -> u64 {
+    "UPDATE users SET status = :status WHERE id = :id"
+}
+
+#[sql(scalar)]
+pub async fn count_by_status(status: Status) -> i64 {
+    "SELECT COUNT(*) FROM users WHERE status = :status"
+}
+
+#[sql(scalar)]
+pub async fn find_name(id: i32) -> Option<String> {
+    "SELECT name FROM users WHERE id = :id"
+}
+```
+- `#[derive(TextEnum)]` implements `SqlType`, `ToSql`, and `FromSql` — usable directly in `#[sql]` and `Executor` queries.
+- Named parameters (`:param`) support reuse, prefix-safe replacement (`:user` vs `:user_id`), and preserve `::type` casts, string literals, and comments.
+
+### 9. Migrations
 ```rust
 use conservator::migrate::Migrator;
 

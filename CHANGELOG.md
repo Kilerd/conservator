@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **`#[sql(scalar)]` action**: Execute custom SQL returning a single scalar value (`-> T`) or optional scalar value (`-> Option<T>`, returning `None` on zero rows or SQL `NULL`).
+- **`#[sql(execute)] -> u64`**: Return the affected row count (`u64`) directly from `#[sql(execute)]` functions while retaining backward compatibility with `-> ()`.
+- **`#[derive(TextEnum)]` `ToSql` / `FromSql` implementations**: Derived text enums can now be passed directly as query parameters in `Executor` methods and `#[sql]` functions, and read directly as scalar results.
+
+### Fixed
+- **`#[sql]` named parameter parser**: Replaced regex/string replacement with a single-pass lexical scanner that assigns deterministic parameter indices, reuses placeholders for repeated parameters, prevents prefix collisions (e.g., `:user` vs `:user_id`), handles parameters at the start of SQL strings, and ignores colons inside string literals, quoted identifiers, comments, dollar-quoted strings, array slices, and PostgreSQL `::` type casts.
+- **Formatting & CI snapshots**: Fixed `rustfmt` diffs in `TextEnum` macro/test files and refreshed `trybuild` compile-fail `.stderr` snapshots for current stable `rustc` diagnostics.
+
 ## [0.2.0] - 2025-12-24
 
 ### Added

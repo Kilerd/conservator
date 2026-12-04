@@ -30,7 +30,7 @@ pub(crate) fn handler(
                 return Err((
                     variant.ident.span(),
                     "TextEnum only supports unit variants (no fields)",
-                ))
+                ));
             }
         }
 
@@ -76,7 +76,7 @@ pub(crate) fn handler(
                 let s: &str = match self {
                     #(#to_sql_arms),*
                 };
-                ::tokio_postgres::types::ToSql::to_sql(&s.to_string(), ty, out)
+                ::tokio_postgres::types::ToSql::to_sql(&s, ty, out)
             }
 
             fn from_sql_value(
@@ -102,6 +102,35 @@ pub(crate) fn handler(
                         | ::tokio_postgres::types::Type::VARCHAR
                         | ::tokio_postgres::types::Type::BPCHAR
                 )
+            }
+        }
+
+        impl ::tokio_postgres::types::ToSql for #ident {
+            fn to_sql(
+                &self,
+                ty: &::tokio_postgres::types::Type,
+                out: &mut ::tokio_postgres::types::private::BytesMut,
+            ) -> Result<::tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+                <Self as ::conservator::SqlType>::to_sql_value(self, ty, out)
+            }
+
+            fn accepts(ty: &::tokio_postgres::types::Type) -> bool {
+                <Self as ::conservator::SqlType>::accepts(ty)
+            }
+
+            ::tokio_postgres::types::to_sql_checked!();
+        }
+
+        impl<'a> ::tokio_postgres::types::FromSql<'a> for #ident {
+            fn from_sql(
+                ty: &::tokio_postgres::types::Type,
+                raw: &'a [u8],
+            ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+                <Self as ::conservator::SqlType>::from_sql_value(ty, raw)
+            }
+
+            fn accepts(ty: &::tokio_postgres::types::Type) -> bool {
+                <Self as ::conservator::SqlType>::accepts(ty)
             }
         }
     };
