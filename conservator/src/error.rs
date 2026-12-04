@@ -38,6 +38,10 @@ pub enum Error {
     /// Invalid SQL query or identifier configuration
     #[error("Invalid query: {0}")]
     InvalidQuery(String),
+
+    /// Invalid connection pool settings (for example `max_size = 0`)
+    #[error("Invalid pool configuration: {0}")]
+    InvalidPoolConfig(String),
 }
 
 impl Error {

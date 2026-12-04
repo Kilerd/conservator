@@ -123,7 +123,9 @@ assert_eq!(pool.recycling_method(), Some(&RecyclingMethod::Verified));
 
 - Pass `PoolConfig::default()` / `ManagerConfig::default()` to keep a default; both together build the same pool as `from_url`.
 - `recycling_method()` / `manager_config()` return `None` only for handles created with `PooledConnection::from(pool)`, because `deadpool-postgres` does not expose the manager config of an existing pool. They read back the config given to `from_config` / `from_config_with_tls` (`config.manager`) as well.
+- `max_size` must be at least 1; `PoolConfig::new(0)` returns `Error::InvalidPoolConfig` (a pool of 0 connections never hands one out). Set `timeouts.wait` in production so a saturated pool returns a timeout error instead of waiting forever.
 - `RecyclingMethod::Clean` runs session-level statements (`RESET ALL`, `pg_advisory_unlock_all()`, `DISCARD TEMP`, ...) on every checkout; do not use it behind a transaction-pooling proxy (see [Using with PgBouncer](#using-with-pgbouncer-transaction-pooling)).
+- A `RecyclingMethod::Custom` query must not contain `DISCARD ALL` or `DEALLOCATE`: they drop the server-side prepared statements while the statement cache still holds them, so later cache hits fail with `prepared statement ... does not exist` (SQLSTATE `26000`, not retried automatically).
 
 #### Prepared Statement Caching
 

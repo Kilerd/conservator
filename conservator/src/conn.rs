@@ -1421,7 +1421,10 @@ impl PooledConnection {
     /// TLS selection, and errors). In addition:
     /// - `pool_config` sets the pool's `max_size`, `timeouts` (`wait`, `create`, `recycle`), and
     ///   `queue_mode`. Start from `PoolConfig::default()` or `PoolConfig::new(max_size)` to keep
-    ///   the `deadpool-postgres` defaults for the fields you do not set.
+    ///   the `deadpool-postgres` defaults for the fields you do not set. `max_size` must be at
+    ///   least 1: a pool of 0 connections would accept the configuration and then never hand out
+    ///   a connection, so `0` returns [`Error::InvalidPoolConfig`]. Also set `timeouts.wait` in
+    ///   production, so a saturated pool returns a timeout error instead of waiting forever.
     /// - `manager_config` sets the [`RecyclingMethod`] used when a connection is handed out
     ///   again. `ManagerConfig::default()` is [`RecyclingMethod::Fast`], the same as
     ///   [`Self::from_url`].
@@ -1429,6 +1432,10 @@ impl PooledConnection {
     /// Note that [`RecyclingMethod::Clean`] runs session-level statements (`RESET ALL`,
     /// `pg_advisory_unlock_all()`, `DISCARD TEMP`, ...) on every checkout, which is not
     /// supported behind transaction-pooling proxies such as PgBouncer (`pool_mode = transaction`).
+    /// A [`RecyclingMethod::Custom`] query must not contain `DISCARD ALL` or `DEALLOCATE`: they
+    /// drop the server-side prepared statements while the statement cache still holds them, so
+    /// every later cache hit fails with `prepared statement ... does not exist` (SQLSTATE
+    /// `26000`, which is not retried automatically).
     ///
     /// Read the effective settings back with [`Self::max_size`], [`Self::timeouts`], and
     /// [`Self::recycling_method`] / [`Self::manager_config`].
@@ -1466,6 +1473,12 @@ impl PooledConnection {
         pool_config: PoolConfig,
         manager_config: ManagerConfig,
     ) -> Result<Self, Error> {
+        if pool_config.max_size == 0 {
+            return Err(Error::InvalidPoolConfig(
+                "max_size must be at least 1: a pool of 0 connections never hands one out"
+                    .to_string(),
+            ));
+        }
         let mut parsed = parse_url_to_config(url)?;
         parsed.config.pool = Some(pool_config);
         parsed.config.manager = Some(manager_config);
@@ -3417,6 +3430,48 @@ mod tests {
                 Err(Error::UrlParse(_))
             ));
         }
+    }
+
+    #[test]
+    fn test_from_url_with_pool_config_rejects_zero_max_size() {
+        for manager_config in [
+            ManagerConfig::default(),
+            ManagerConfig {
+                recycling_method: RecyclingMethod::Verified,
+            },
+        ] {
+            let err = PooledConnection::from_url_with_pool_config(
+                "postgres://u:p@localhost:5432/db",
+                PoolConfig::new(0),
+                manager_config,
+            )
+            .expect_err("max_size = 0 must be rejected");
+            assert!(
+                matches!(&err, Error::InvalidPoolConfig(msg) if msg.contains("max_size")),
+                "expected Error::InvalidPoolConfig, got {err:?}"
+            );
+        }
+
+        // Also with timeouts set: the pool would never hand out a connection either way
+        let mut pool_config = PoolConfig::new(0);
+        pool_config.timeouts.wait = Some(Duration::from_millis(10));
+        assert!(matches!(
+            PooledConnection::from_url_with_pool_config(
+                "postgres://u:p@localhost:5432/db",
+                pool_config,
+                ManagerConfig::default(),
+            ),
+            Err(Error::InvalidPoolConfig(_))
+        ));
+
+        // The smallest valid pool is accepted
+        let pool = PooledConnection::from_url_with_pool_config(
+            "postgres://u:p@localhost:5432/db",
+            PoolConfig::new(1),
+            ManagerConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(pool.max_size(), 1);
     }
 
     #[cfg(not(any(feature = "tls-rustls", feature = "tls-rustls-ring")))]
