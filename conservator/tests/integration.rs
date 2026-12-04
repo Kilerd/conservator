@@ -36,3 +36,6 @@ mod upsert_types_errors;
 
 #[path = "integration/dynamic_queries_partial_updates.rs"]
 mod dynamic_queries_partial_updates;
+
+#[path = "integration/joins.rs"]
+mod joins;

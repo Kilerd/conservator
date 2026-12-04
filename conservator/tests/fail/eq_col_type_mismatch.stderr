@@ -1,0 +1,22 @@
+error[E0277]: the trait bound `Field<i32>: CompatibleField<Field<String>>` is not satisfied
+ --> tests/fail/eq_col_type_mismatch.rs:6:25
+  |
+6 |     let _expr = user_id.eq_col(user_name);
+  |                         ^^^^^^ unsatisfied trait bound
+  |
+  = help: the trait `CompatibleField<Field<String>>` is not implemented for `Field<i32>`
+  = help: the following other types implement trait `CompatibleField<Other>`:
+            `Field<Option<T>>` implements `CompatibleField<&Field<T>>`
+            `Field<Option<T>>` implements `CompatibleField<Field<T>>`
+            `Field<T>` implements `CompatibleField<&Field<Option<T>>>`
+            `Field<T>` implements `CompatibleField<&Field<T>>`
+            `Field<T>` implements `CompatibleField<Field<Option<T>>>`
+            `Field<T>` implements `CompatibleField<Field<T>>`
+note: required by a bound in `Field::<T>::eq_col`
+ --> src/field.rs
+  |
+  |     pub fn eq_col<R>(&self, other: R) -> Expression
+  |            ------ required by a bound in this associated function
+  |     where
+  |         Self: CompatibleField<R>,
+  |               ^^^^^^^^^^^^^^^^^^ required by this bound in `Field::<T>::eq_col`

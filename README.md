@@ -201,6 +201,58 @@ let next_job = Job::select()
 // DISTINCT, GROUP BY, empty OF lists, or nullable sides of outer joins with Error::InvalidQuery).
 ```
 
+#### JOINs, Table Aliases, and Joined Projections
+
+`SelectBuilder` supports `INNER JOIN`, `LEFT JOIN`, and `RIGHT JOIN` with table aliases, type-safe column-to-column comparisons (`Field::eq_col`, `ne_col`, `gt_col`, `lt_col`, `gte_col`, `lte_col` — also supporting nullable foreign keys `Field<Option<T>>` compared with `Field<T>`), multi-column `ON` predicates, automatic table qualification across `SELECT`, `ON`, `WHERE`, `GROUP BY`, `ORDER BY`, `DISTINCT ON`, `count()`, and `exists()`, and explicit joined-column projections:
+
+```rust
+use conservator::Selectable;
+
+#[derive(Debug, Selectable)]
+pub struct OrderWithUser {
+    pub order_id: i32,
+    pub total: i32,
+    pub user_name: String,
+    pub user_email: Option<String>,
+}
+
+// Aliased JOIN with multi-column ON and projected columns from both tables
+let o = Order::COLUMNS.aliased("o");
+let u = User::COLUMNS.aliased("u");
+
+let rows: Vec<OrderWithUser> = Order::select()
+    .alias("o")
+    .join_table_as::<User>(
+        "u",
+        o.user_id.eq_col(u.id) & o.tenant_id.eq_col(u.tenant_id),
+    )
+    .select_column_as(o.id, "order_id")
+    .select_column(o.total)
+    .select_column_as(u.name, "user_name")
+    .select_column_as(u.email, "user_email")
+    .filter(o.tenant_id.eq(tenant_id))
+    .order_by(o.id.desc())
+    .returning::<OrderWithUser>()
+    .all(&pool)
+    .await?;
+
+// Self-join using distinct aliases (nullable parent_id: Field<Option<i32>> vs id: Field<i32>)
+let c = Category::COLUMNS.aliased("c");
+let p = Category::COLUMNS.aliased("p");
+
+let tree = Category::select()
+    .alias("c")
+    .left_join_table_as::<Category>("p", c.parent_id.eq_col(p.id))
+    .select_column(c.id)
+    .select_column(c.name)
+    .select_column_as(p.name, "parent_name")
+    .returning::<CategoryWithParent>()
+    .all(&pool)
+    .await?;
+```
+
+**When to use `#[sql]` instead:** `SelectBuilder` validates alias uniqueness and that every column name required by `Returning` is present in `.select_column*()`, but Rust cannot statically verify that each aliased column's SQL type matches the target `Selectable` DTO field type, nor express aggregate projections (`SUM`/`COUNT` columns), `HAVING`, window functions, or CTEs (`WITH`). For complex multi-table JOINs, use `#[sql]` paired with a `#[derive(Selectable)]` DTO.
+
 #### Custom Return Type with `Selectable`
 
 Use `#[derive(Selectable)]` to define lightweight projection types:
