@@ -238,6 +238,9 @@ async fn test_statement_cache_lru_bounds_client_and_server_prepared_statements()
         "server-side pg_prepared_statements must not exceed LRU capacity"
     );
 
+    // Return the single pooled connection (max_size = 1) before checking it out again below
+    drop(conn);
+
     // Verify true LRU (not FIFO): clear, insert q1..=q3 into capacity 3, touch q1, insert q4 ->
     // q2 (least recently used) must be evicted and closed on PostgreSQL while q1 remains.
     pool.clear_statement_cache();
