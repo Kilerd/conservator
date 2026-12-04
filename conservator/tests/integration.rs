@@ -33,3 +33,6 @@ mod statement_cache;
 
 #[path = "integration/upsert_types_errors.rs"]
 mod upsert_types_errors;
+
+#[path = "integration/dynamic_queries_partial_updates.rs"]
+mod dynamic_queries_partial_updates;

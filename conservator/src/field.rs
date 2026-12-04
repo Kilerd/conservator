@@ -173,6 +173,9 @@ impl<T: IntoValue> Field<T> {
 
     /// 创建 field IN (values) 表达式
     ///
+    /// 当 `values` 为空时生成恒假谓词 `FALSE`（避免 PostgreSQL `IN ()` 语法错误）。
+    /// 若希望在参数数量可变时保持单条预编译语句，也可改用 [`Self::eq_any`]。
+    ///
     /// ```ignore
     /// let expr = User::COLUMNS.status.in_list(vec![1, 2, 3]);
     /// let result = expr.build();
@@ -182,6 +185,20 @@ impl<T: IntoValue> Field<T> {
     pub fn in_list(&self, values: Vec<T>) -> Expression {
         let values: Vec<Value> = values.into_iter().map(|v| v.into_value()).collect();
         Expression::comparison_multi(self.info(), Operator::In, values)
+    }
+}
+
+impl<T> Field<T>
+where
+    Vec<T>: IntoValue,
+{
+    /// Create a `"field" = ANY($n)` expression binding a PostgreSQL array parameter.
+    ///
+    /// Unlike [`Self::in_list`], this always binds a single array parameter regardless of slice
+    /// length (keeping prepared statement SQL constant for statement caching, and evaluating
+    /// cleanly to false for an empty `Vec`).
+    pub fn eq_any(&self, values: Vec<T>) -> Expression {
+        Expression::comparison(self.info(), Operator::EqAny, values.into_value())
     }
 }
 
@@ -205,7 +222,41 @@ impl<T: IntoValue> Field<Option<T>> {
     }
 }
 
-// 为 Field<String> 提供 LIKE 方法
+impl<T> Field<Option<T>>
+where
+    Vec<T>: IntoValue,
+{
+    /// Create a `"field" = ANY($n)` expression on a nullable column matching any non-NULL
+    /// element in `values`.
+    pub fn eq_any_non_null(&self, values: Vec<T>) -> Expression {
+        Expression::comparison(self.info(), Operator::EqAny, values.into_value())
+    }
+}
+
+/// Escape literal PostgreSQL `LIKE` / `ILIKE` metacharacters (`%`, `_`, and `escape`)
+/// by prefixing each occurrence with `escape`.
+///
+/// Does not wrap the result in `%` wildcards so callers can build prefix (`format!("{}%", ...)`),
+/// suffix (`format!("%{}", ...)`), or contains (`format!("%{}%", ...)`) patterns explicitly.
+///
+/// # Example
+/// ```rust
+/// use conservator::escape_like_pattern;
+///
+/// assert_eq!(escape_like_pattern(r"100%_a\b", '\\'), r"100\%\_a\\b");
+/// ```
+pub fn escape_like_pattern(input: &str, escape: char) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch == escape || ch == '%' || ch == '_' {
+            out.push(escape);
+        }
+        out.push(ch);
+    }
+    out
+}
+
+// 为 Field<String> 提供 LIKE / ILIKE 方法
 impl Field<String> {
     /// 创建 field LIKE pattern 表达式
     ///
@@ -217,6 +268,72 @@ impl Field<String> {
     /// ```
     pub fn like(&self, pattern: &str) -> Expression {
         Expression::comparison(self.info(), Operator::Like, Value::new(pattern.to_string()))
+    }
+
+    /// Create a case-insensitive `"field" ILIKE $1` expression.
+    pub fn ilike(&self, pattern: &str) -> Expression {
+        Expression::comparison(
+            self.info(),
+            Operator::ILike,
+            Value::new(pattern.to_string()),
+        )
+    }
+
+    /// Create a case-insensitive `"field" ILIKE $1 ESCAPE $2` expression with an explicit
+    /// escape character (pair with [`escape_like_pattern`] to safely match user search terms
+    /// containing `%`, `_`, or `escape`).
+    pub fn ilike_escaped(&self, pattern: &str, escape: char) -> Expression {
+        Expression::comparison_multi(
+            self.info(),
+            Operator::ILikeEscape,
+            vec![
+                Value::new(pattern.to_string()),
+                Value::new(escape.to_string()),
+            ],
+        )
+    }
+
+    /// Create a case-insensitive substring match (`"field" ILIKE $1 ESCAPE $2`) escaping
+    /// `%`, `_`, and `\` inside `needle` automatically.
+    pub fn ilike_contains(&self, needle: &str) -> Expression {
+        let pattern = format!("%{}%", escape_like_pattern(needle, '\\'));
+        self.ilike_escaped(&pattern, '\\')
+    }
+}
+
+// 为 Field<Option<String>> 提供 LIKE / ILIKE 方法
+impl Field<Option<String>> {
+    /// Create a `"field" LIKE $1` expression on a nullable text column.
+    pub fn like(&self, pattern: &str) -> Expression {
+        Expression::comparison(self.info(), Operator::Like, Value::new(pattern.to_string()))
+    }
+
+    /// Create a case-insensitive `"field" ILIKE $1` expression on a nullable text column.
+    pub fn ilike(&self, pattern: &str) -> Expression {
+        Expression::comparison(
+            self.info(),
+            Operator::ILike,
+            Value::new(pattern.to_string()),
+        )
+    }
+
+    /// Create a case-insensitive `"field" ILIKE $1 ESCAPE $2` expression on a nullable text column.
+    pub fn ilike_escaped(&self, pattern: &str, escape: char) -> Expression {
+        Expression::comparison_multi(
+            self.info(),
+            Operator::ILikeEscape,
+            vec![
+                Value::new(pattern.to_string()),
+                Value::new(escape.to_string()),
+            ],
+        )
+    }
+
+    /// Create a case-insensitive substring match on a nullable text column escaping `%`, `_`,
+    /// and `\` inside `needle` automatically.
+    pub fn ilike_contains(&self, needle: &str) -> Expression {
+        let pattern = format!("%{}%", escape_like_pattern(needle, '\\'));
+        self.ilike_escaped(&pattern, '\\')
     }
 }
 
@@ -236,22 +353,49 @@ mod tests {
     }
 
     #[test]
-    fn test_field_like() {
+    fn test_field_like_and_ilike_escaped() {
         let field: Field<String> = Field::new("name", "users", false);
         let expr = field.like("John%");
         let result = expr.build();
         assert_eq!(result.sql, "\"name\" LIKE $1");
         assert_eq!(result.values.len(), 1);
         assert!(format!("{:?}", result.values[0]).contains("John%"));
+
+        let ilike_res = field.ilike("john%").build();
+        assert_eq!(ilike_res.sql, "\"name\" ILIKE $1");
+        assert_eq!(ilike_res.values.len(), 1);
+
+        let escaped = field.ilike_escaped(r"%100\%\_%", '\\').build();
+        assert_eq!(escaped.sql, "\"name\" ILIKE $1 ESCAPE $2");
+        assert_eq!(escaped.values.len(), 2);
+
+        let opt_field: Field<Option<String>> = Field::new("bio", "users", false);
+        let opt_res = opt_field.ilike_contains(r"50%_off\now").build();
+        assert_eq!(opt_res.sql, "\"bio\" ILIKE $1 ESCAPE $2");
+        assert_eq!(opt_res.values.len(), 2);
+        assert_eq!(escape_like_pattern(r"50%_off\now", '\\'), r"50\%\_off\\now");
     }
 
     #[test]
-    fn test_field_in_list() {
+    fn test_field_in_list_and_eq_any() {
         let field: Field<i32> = Field::new("status", "users", false);
         let expr = field.in_list(vec![1, 2, 3]);
         let result = expr.build();
         assert_eq!(result.sql, "\"status\" IN ($1, $2, $3)");
         assert_eq!(result.values.len(), 3);
+
+        let empty_in = field.in_list(vec![]).build();
+        assert_eq!(empty_in.sql, "FALSE");
+        assert!(empty_in.values.is_empty());
+
+        let any_res = field.eq_any(vec![1, 2, 3]).build();
+        assert_eq!(any_res.sql, "\"status\" = ANY($1)");
+        assert_eq!(any_res.values.len(), 1);
+
+        let opt_field: Field<Option<i32>> = Field::new("group_id", "users", false);
+        let opt_any = opt_field.eq_any_non_null(vec![10, 20]).build();
+        assert_eq!(opt_any.sql, "\"group_id\" = ANY($1)");
+        assert_eq!(opt_any.values.len(), 1);
     }
 
     #[test]

@@ -67,11 +67,21 @@ let user_id = CreateUser {
 let user = User::fetch_one_by_pk(&user_id, &pool).await?;
 let all_users = User::select().all(&pool).await?;
 
-// UPDATE - Query Builder Style
-User::update()
-    .set(User::COLUMNS.name, "Bob".to_string())
+// UPDATE - Query Builder Style (supports set_if_some, static &'static str set_raw, execute,
+// returning_all on any Executor, and returning_optional on TransactionalExecutor only)
+let updated = User::update()
+    .set_raw(User::COLUMNS.updated_at, "now()", vec![])
+    .set_if_some(User::COLUMNS.name, maybe_name)
     .filter(User::COLUMNS.id.eq(user_id))
-    .execute(&pool)
+    .returning_all(&pool) // or .returning_optional(&tx) inside a Transaction
+    .await?;
+
+// INSERT with per-column static SQL expression (appends or overrides column, parenthesized,
+// auto-renumbers params, composes with on_conflict_do_nothing / on_conflict_do_update)
+let created = CreateUser { name: "Alice".into(), email: "alice@example.com".into() }
+    .insert::<User>()
+    .set_raw(User::COLUMNS.created_at, "now()", vec![])
+    .returning_entity(&pool)
     .await?;
 
 // UPDATE - Active Record Style
@@ -79,10 +89,10 @@ let mut user = User::fetch_one_by_pk(&user_id, &pool).await?;
 user.name = "Bob".to_string();
 user.save(&pool).await?;
 
-// DELETE
-User::delete()
+// DELETE (supports execute, returning_all on any Executor, returning_optional(&tx) in Transaction)
+let deleted = User::delete()
     .filter(User::COLUMNS.id.eq(user_id))
-    .execute(&pool)
+    .returning_all(&pool) // or .returning_optional(&tx) inside a Transaction
     .await?;
 ```
 
@@ -130,10 +140,12 @@ Job::select()
 
 ### 4. Expression Operators
 - Comparison: `.eq()`, `.ne()`, `.gt()`, `.lt()`, `.gte()`, `.lte()`
-- Pattern: `.like("pattern%")`
+- Pattern (on `Field<String>` & `Field<Option<String>>`): `.like("pattern%")`, `.ilike("pattern%")`, `.ilike_escaped(pattern, '\\')`, `.ilike_contains(needle)`, `escape_like_pattern(raw, '\\')`
 - Null checks: `.is_null()`, `.is_not_null()`
-- List: `.in_list(vec![1, 2, 3])`
+- List / Array: `.in_list(vec![1, 2, 3])` (empty `vec![]` emits `FALSE`), `.eq_any(vec![1, 2, 3])` (`= ANY($n)`), `.eq_any_non_null(vec![...])`
 - Range: `.between(start, end)`
+- Composite tuple cursors: `tuple2(col_a, col_b).lt((a, b))` / `.gt(...)`, `tuple3(...)`
+- Parameterized raw SQL predicates: `Expression::raw("\"spec\"->>{} = {}", vec![...])` (static `&'static str` template only; pass dynamic JSONB keys via bound params; supports `{}` / `$?` or `$1..$N`, auto-renumbered & wrapped in parens; rejects `--` / `/* */` comments, `;`, unbalanced parens, and `abc{}`; unchecked `build()` panics on invalid raw templates while `try_build()` / execution methods return `Error::InvalidQuery`)
 - Logical: `&` (AND), `|` (OR)
 
 ### 5. Custom Return Types
@@ -164,13 +176,14 @@ let inserted = CreateUser { name: "Alice".into(), email: "alice@example.com".int
 
 // Partial unique index or constraint upsert (DO UPDATE requires explicit target;
 // columns_where predicate must be &'static str; update_columns must be a subset of the
-// Creatable INSERT columns — validated with Error::InvalidQuery so EXCLUDED defaults/NULL
-// cannot silently overwrite existing data)
+// effective INSERT columns — Creatable columns plus any set_raw columns — validated with
+// Error::InvalidQuery so EXCLUDED defaults/NULL cannot silently overwrite existing data)
 let upserted = CreateUser { name: "Alice v2".into(), email: "alice@example.com".into() }
     .insert::<User>()
+    .set_raw(User::COLUMNS.updated_at, "now()", vec![])
     .on_conflict_do_update(
         ConflictTarget::columns_where(["email"], "deleted_at IS NULL"),
-        ["name"],
+        ["name", "updated_at"],
     )
     .returning_entity(&pool)
     .await?;
@@ -288,6 +301,8 @@ let users = User::select()
 
 ### Count & Exists
 ```rust
+// Note: count() and exists() ignore ORDER BY, LIMIT, and OFFSET.
+// To check for a next page, fetch `page_size + 1` rows or probe `.limit(1).offset(n).all(&pool)`.
 let count = User::select()
     .filter(User::COLUMNS.active.eq(true))
     .count(&pool)

@@ -1,4 +1,5 @@
-use crate::{Creatable, Domain, Error, Executor, Selectable};
+use crate::expression::render_raw_sql_template;
+use crate::{Creatable, Domain, Error, Executor, Field, Selectable, SqlResult, Value};
 use std::marker::PhantomData;
 
 /// Conflict target specification for PostgreSQL `INSERT ... ON CONFLICT`.
@@ -249,12 +250,6 @@ fn parse_insert_column_list(columns_sql: &str) -> Result<Vec<String>, Error> {
         }
     }
 
-    if cols.is_empty() {
-        return Err(Error::InvalidQuery(
-            "INSERT column list must not be empty".to_string(),
-        ));
-    }
-
     Ok(cols)
 }
 
@@ -271,6 +266,14 @@ fn quote_column_list(cols: &[String]) -> Result<String, Error> {
     Ok(quoted.join(", "))
 }
 
+enum InsertSlot {
+    Value(Value),
+    Raw {
+        expr_sql: &'static str,
+        values: Vec<Value>,
+    },
+}
+
 /// 构建返回列名的 SQL 片段
 fn returning_columns<T: Domain>() -> String {
     T::COLUMN_NAMES
@@ -282,7 +285,8 @@ fn returning_columns<T: Domain>() -> String {
 
 /// INSERT 查询构建器
 ///
-/// 用于构建 INSERT 语句，支持 `ON CONFLICT DO NOTHING` / `DO UPDATE` 以及多种返回方式。
+/// 用于构建 INSERT 语句，支持 `ON CONFLICT DO NOTHING` / `DO UPDATE`、通过 [`Self::set_raw`]
+/// 为指定列写入参数化 SQL 表达式（如 `now()` 或 `CASE ...`）以及多种返回方式。
 ///
 /// # Example
 /// ```ignore
@@ -301,16 +305,18 @@ fn returning_columns<T: Domain>() -> String {
 ///     .returning_entity_optional(db)
 ///     .await?;
 ///
-/// // Upsert（冲突时更新指定列）
+/// // Upsert（冲突时更新指定列，并配合 set_raw 刷新时间戳）
 /// let upserted = CreateUser { name: "updated".into(), email: "a@b.com".into() }
 ///     .insert::<User>()
-///     .on_conflict_do_update(ConflictTarget::columns(["email"]), ["name"])
+///     .set_raw(User::COLUMNS.updated_at, "now()", vec![])
+///     .on_conflict_do_update(ConflictTarget::columns(["email"]), ["name", "updated_at"])
 ///     .returning_entity(db)
 ///     .await?;
 /// ```
 pub struct InsertBuilder<T: Domain, C: Creatable> {
     data: C,
     on_conflict: Option<OnConflict>,
+    raw_columns: Vec<(String, &'static str, Vec<Value>)>,
     _phantom: PhantomData<T>,
 }
 
@@ -319,6 +325,7 @@ impl<T: Domain, C: Creatable> InsertBuilder<T, C> {
         Self {
             data,
             on_conflict: None,
+            raw_columns: Vec::new(),
             _phantom: PhantomData,
         }
     }
@@ -349,10 +356,11 @@ impl<T: Domain, C: Creatable> InsertBuilder<T, C> {
     /// # `EXCLUDED` Column Validation
     ///
     /// In PostgreSQL, `EXCLUDED` represents the proposed insert row: any column omitted from the
-    /// [`Creatable`] struct evaluates to its column default or `NULL` in `EXCLUDED` and would
+    /// `INSERT` column list evaluates to its column default or `NULL` in `EXCLUDED` and would
     /// silently overwrite existing data. Every column in `update_columns` is therefore validated
-    /// at build time to be a subset of the `INSERT` column list; listing a column not present in
-    /// the [`Creatable`] struct returns [`Error::InvalidQuery`].
+    /// at build time to be a subset of the effective `INSERT` column list (the [`Creatable`]
+    /// columns plus any columns added via [`Self::set_raw`]); listing an un-inserted column
+    /// returns [`Error::InvalidQuery`].
     ///
     /// Calling `on_conflict_*` multiple times replaces the previous conflict clause.
     pub fn on_conflict_do_update<I, S>(mut self, target: ConflictTarget, update_columns: I) -> Self
@@ -371,27 +379,137 @@ impl<T: Domain, C: Creatable> InsertBuilder<T, C> {
         self
     }
 
-    fn build_sql(&self, returning: Option<&str>) -> Result<String, Error> {
-        let columns_sql = self.data.get_columns();
-        let conflict_sql = match &self.on_conflict {
-            Some(conflict) => {
-                let inserted_cols = parse_insert_column_list(columns_sql)?;
-                format!(" {}", conflict.to_sql(Some(&inserted_cols))?)
-            }
-            None => String::new(),
-        };
+    /// Assign a column to a raw SQL expression with automatically renumbered bound parameters
+    /// (for example `now()`, `now() + interval '1 hour'`, or `CASE WHEN {} THEN {} ELSE {} END`).
+    ///
+    /// - If `field` is **not** present in the [`Creatable`] struct, the column and expression
+    ///   are appended to the `INSERT` column and `VALUES` lists (and included in the effective
+    ///   `INSERT` column list validated by [`Self::on_conflict_do_update`]).
+    /// - If `field` **is** already present in the [`Creatable`] struct (or was set by an earlier
+    ///   `set_raw` call), its slot is replaced in place so the column is never listed twice and
+    ///   parameter indices stay contiguous.
+    ///
+    /// Each rendered expression is wrapped in parentheses inside `VALUES (...)`. Supports
+    /// `{}` / `$?` sequential placeholders or 1-based `$1`, `$2`, ... positional placeholders
+    /// (see [`crate::Expression::raw`] for validation rules, including rejection of comments,
+    /// semicolons, and unbalanced parentheses).
+    ///
+    /// # Security
+    ///
+    /// `expr_sql` is restricted to `&'static str` so untrusted runtime strings cannot be formatted
+    /// into SQL. Pass dynamic values — including dynamic JSONB keys (e.g.
+    /// `jsonb_build_object({}, {})`) — via `values`.
+    pub fn set_raw<V>(
+        mut self,
+        field: Field<V>,
+        expr_sql: &'static str,
+        values: Vec<Value>,
+    ) -> Self {
+        self.raw_columns
+            .push((field.name.to_string(), expr_sql, values));
+        self
+    }
+
+    fn try_build_sql(self, returning: Option<&str>) -> Result<SqlResult, Error> {
         let returning_sql = match returning {
             Some(cols) => format!(" RETURNING {}", cols),
             None => String::new(),
         };
-        Ok(format!(
-            "INSERT INTO {} {} VALUES {}{}{}",
+
+        if self.raw_columns.is_empty() {
+            let columns_sql = self.data.get_columns();
+            let conflict_sql = match &self.on_conflict {
+                Some(conflict) => {
+                    let inserted_cols = parse_insert_column_list(columns_sql)?;
+                    format!(" {}", conflict.to_sql(Some(&inserted_cols))?)
+                }
+                None => String::new(),
+            };
+            let sql = format!(
+                "INSERT INTO {} {} VALUES {}{}{}",
+                T::TABLE_NAME,
+                columns_sql,
+                self.data.get_insert_sql(),
+                conflict_sql,
+                returning_sql
+            );
+            return Ok(SqlResult {
+                sql,
+                values: self.data.get_values(),
+            });
+        }
+
+        let base_cols = parse_insert_column_list(self.data.get_columns())?;
+        let base_vals = self.data.get_values();
+        if base_cols.len() != base_vals.len() {
+            return Err(Error::InvalidQuery(format!(
+                "Creatable column count ({}) does not match value count ({})",
+                base_cols.len(),
+                base_vals.len()
+            )));
+        }
+
+        let mut slots: Vec<(String, InsertSlot)> = base_cols
+            .into_iter()
+            .zip(base_vals)
+            .map(|(col, val)| (col, InsertSlot::Value(val)))
+            .collect();
+
+        for (col_name, expr_sql, raw_vals) in self.raw_columns {
+            crate::conn::quote_pg_ident(&col_name)?;
+            let new_slot = InsertSlot::Raw {
+                expr_sql,
+                values: raw_vals,
+            };
+            if let Some((_, existing)) = slots.iter_mut().find(|(c, _)| c == &col_name) {
+                *existing = new_slot;
+            } else {
+                slots.push((col_name, new_slot));
+            }
+        }
+
+        let effective_cols: Vec<String> = slots.iter().map(|(c, _)| c.clone()).collect();
+        let conflict_sql = match &self.on_conflict {
+            Some(conflict) => format!(" {}", conflict.to_sql(Some(&effective_cols))?),
+            None => String::new(),
+        };
+
+        let mut quoted_cols = Vec::with_capacity(slots.len());
+        let mut value_exprs = Vec::with_capacity(slots.len());
+        let mut all_values = Vec::new();
+        let mut param_idx = 1usize;
+
+        for (col_name, slot) in slots {
+            quoted_cols.push(crate::conn::quote_pg_ident(&col_name)?);
+            match slot {
+                InsertSlot::Value(val) => {
+                    value_exprs.push(format!("${}", param_idx));
+                    param_idx += 1;
+                    all_values.push(val);
+                }
+                InsertSlot::Raw { expr_sql, values } => {
+                    let (rendered, next_idx) =
+                        render_raw_sql_template(expr_sql, values.len(), param_idx)?;
+                    value_exprs.push(format!("({})", rendered));
+                    param_idx = next_idx;
+                    all_values.extend(values);
+                }
+            }
+        }
+
+        let sql = format!(
+            "INSERT INTO {} ({}) VALUES ({}){}{}",
             T::TABLE_NAME,
-            columns_sql,
-            self.data.get_insert_sql(),
+            quoted_cols.join(", "),
+            value_exprs.join(", "),
             conflict_sql,
             returning_sql
-        ))
+        );
+
+        Ok(SqlResult {
+            sql,
+            values: all_values,
+        })
     }
 
     /// 执行 INSERT（不返回行），返回受影响的行数
@@ -400,12 +518,11 @@ impl<T: Domain, C: Creatable> InsertBuilder<T, C> {
     ///
     /// 配合 [`Self::on_conflict_do_nothing`] 时，发生冲突且跳过插入会返回 `Ok(0)`。
     pub async fn execute<E: Executor>(self, executor: &E) -> Result<u64, Error> {
-        let sql = self.build_sql(None)?;
-        let values = self.data.get_values();
-        let prepared = super::PreparedParams::new(values)?;
+        let sql_result = self.try_build_sql(None)?;
+        let prepared = super::PreparedParams::new(sql_result.values)?;
         let param_refs = prepared.as_params();
 
-        executor.execute(&sql, &param_refs).await
+        executor.execute(&sql_result.sql, &param_refs).await
     }
 
     /// 执行 INSERT 并返回主键
@@ -419,14 +536,12 @@ impl<T: Domain, C: Creatable> InsertBuilder<T, C> {
         T::PrimaryKey: for<'r> tokio_postgres::types::FromSql<'r>,
     {
         let pk_col = crate::conn::quote_pg_ident(T::PK_FIELD_NAME)?;
-        let sql = self.build_sql(Some(&pk_col))?;
-
-        let values = self.data.get_values();
-        let prepared = super::PreparedParams::new(values)?;
+        let sql_result = self.try_build_sql(Some(&pk_col))?;
+        let prepared = super::PreparedParams::new(sql_result.values)?;
         let param_refs = prepared.as_params();
 
         executor
-            .query_scalar::<T::PrimaryKey>(&sql, &param_refs)
+            .query_scalar::<T::PrimaryKey>(&sql_result.sql, &param_refs)
             .await
     }
 
@@ -443,13 +558,11 @@ impl<T: Domain, C: Creatable> InsertBuilder<T, C> {
         T::PrimaryKey: for<'r> tokio_postgres::types::FromSql<'r>,
     {
         let pk_col = crate::conn::quote_pg_ident(T::PK_FIELD_NAME)?;
-        let sql = self.build_sql(Some(&pk_col))?;
-
-        let values = self.data.get_values();
-        let prepared = super::PreparedParams::new(values)?;
+        let sql_result = self.try_build_sql(Some(&pk_col))?;
+        let prepared = super::PreparedParams::new(sql_result.values)?;
         let param_refs = prepared.as_params();
 
-        match executor.query_opt(&sql, &param_refs).await? {
+        match executor.query_opt(&sql_result.sql, &param_refs).await? {
             Some(row) => Ok(Some(row.try_get::<_, T::PrimaryKey>(0)?)),
             None => Ok(None),
         }
@@ -466,13 +579,11 @@ impl<T: Domain, C: Creatable> InsertBuilder<T, C> {
         T: Selectable,
     {
         let returning = returning_columns::<T>();
-        let sql = self.build_sql(Some(&returning))?;
-
-        let values = self.data.get_values();
-        let prepared = super::PreparedParams::new(values)?;
+        let sql_result = self.try_build_sql(Some(&returning))?;
+        let prepared = super::PreparedParams::new(sql_result.values)?;
         let param_refs = prepared.as_params();
 
-        let row = executor.query_one(&sql, &param_refs).await?;
+        let row = executor.query_one(&sql_result.sql, &param_refs).await?;
         T::from_row(&row)
     }
 
@@ -489,13 +600,11 @@ impl<T: Domain, C: Creatable> InsertBuilder<T, C> {
         T: Selectable,
     {
         let returning = returning_columns::<T>();
-        let sql = self.build_sql(Some(&returning))?;
-
-        let values = self.data.get_values();
-        let prepared = super::PreparedParams::new(values)?;
+        let sql_result = self.try_build_sql(Some(&returning))?;
+        let prepared = super::PreparedParams::new(sql_result.values)?;
         let param_refs = prepared.as_params();
 
-        match executor.query_opt(&sql, &param_refs).await? {
+        match executor.query_opt(&sql_result.sql, &param_refs).await? {
             Some(row) => Ok(Some(T::from_row(&row)?)),
             None => Ok(None),
         }
@@ -743,8 +852,9 @@ mod tests {
     #[test]
     fn test_insert_builder_on_conflict_sql_variants() {
         let sql_plain = InsertBuilder::<DummyEntity, _>::new(sample_create())
-            .build_sql(None)
-            .unwrap();
+            .try_build_sql(None)
+            .unwrap()
+            .sql;
         assert_eq!(
             sql_plain,
             "INSERT INTO users (\"email\",\"name\") VALUES ($1,$2)"
@@ -752,8 +862,9 @@ mod tests {
 
         let sql_any = InsertBuilder::<DummyEntity, _>::new(sample_create())
             .on_conflict_do_nothing(ConflictTarget::any())
-            .build_sql(Some("\"id\""))
-            .unwrap();
+            .try_build_sql(Some("\"id\""))
+            .unwrap()
+            .sql;
         assert_eq!(
             sql_any,
             "INSERT INTO users (\"email\",\"name\") VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING \"id\""
@@ -761,8 +872,9 @@ mod tests {
 
         let sql_cols = InsertBuilder::<DummyEntity, _>::new(sample_create())
             .on_conflict_do_nothing(ConflictTarget::columns(["email"]))
-            .build_sql(Some(&returning_columns::<DummyEntity>()))
-            .unwrap();
+            .try_build_sql(Some(&returning_columns::<DummyEntity>()))
+            .unwrap()
+            .sql;
         assert_eq!(
             sql_cols,
             "INSERT INTO users (\"email\",\"name\") VALUES ($1,$2) ON CONFLICT (\"email\") DO NOTHING RETURNING \"id\", \"email\", \"name\""
@@ -773,8 +885,9 @@ mod tests {
                 ConflictTarget::columns_where(["email"], "deleted_at IS NULL"),
                 ["name"],
             )
-            .build_sql(None)
-            .unwrap();
+            .try_build_sql(None)
+            .unwrap()
+            .sql;
         assert_eq!(
             sql_partial_upsert,
             "INSERT INTO users (\"email\",\"name\") VALUES ($1,$2) ON CONFLICT (\"email\") WHERE deleted_at IS NULL DO UPDATE SET \"name\" = EXCLUDED.\"name\""
@@ -783,8 +896,9 @@ mod tests {
         let update_cols: &[&str] = &["name", "email"];
         let sql_constraint_upsert = InsertBuilder::<DummyEntity, _>::new(sample_create())
             .on_conflict_do_update(ConflictTarget::constraint("uq_users_email"), update_cols)
-            .build_sql(Some("\"id\""))
-            .unwrap();
+            .try_build_sql(Some("\"id\""))
+            .unwrap()
+            .sql;
         assert_eq!(
             sql_constraint_upsert,
             "INSERT INTO users (\"email\",\"name\") VALUES ($1,$2) ON CONFLICT ON CONSTRAINT \"uq_users_email\" DO UPDATE SET \"name\" = EXCLUDED.\"name\", \"email\" = EXCLUDED.\"email\" RETURNING \"id\""
@@ -826,8 +940,9 @@ mod tests {
                 ConflictTarget::constraint("bad\"name; DROP TABLE users;--"),
                 ["weird\"col"],
             )
-            .build_sql(None)
-            .unwrap();
+            .try_build_sql(None)
+            .unwrap()
+            .sql;
         assert!(quoted.contains("ON CONSTRAINT \"bad\"\"name; DROP TABLE users;--\""));
         assert!(quoted.contains("\"weird\"\"col\" = EXCLUDED.\"weird\"\"col\""));
 
@@ -835,7 +950,7 @@ mod tests {
         // columns with defaults/NULL
         let err_omitted_col = InsertBuilder::<DummyEntity, _>::new(sample_create())
             .on_conflict_do_update(ConflictTarget::columns(["email"]), ["role"])
-            .build_sql(None)
+            .try_build_sql(None)
             .unwrap_err();
         assert!(matches!(err_omitted_col, Error::InvalidQuery(_)));
         assert!(err_omitted_col.to_string().contains("role"));
@@ -849,47 +964,47 @@ mod tests {
         // ConflictTarget::Any with DO UPDATE is invalid in PostgreSQL
         let err_any_update = InsertBuilder::<DummyEntity, _>::new(sample_create())
             .on_conflict_do_update(ConflictTarget::Any, ["name"])
-            .build_sql(None)
+            .try_build_sql(None)
             .unwrap_err();
         assert!(matches!(err_any_update, Error::InvalidQuery(_)));
 
         // Empty update column list is invalid
         let err_empty_update = InsertBuilder::<DummyEntity, _>::new(sample_create())
             .on_conflict_do_update(ConflictTarget::columns(["email"]), Vec::<&str>::new())
-            .build_sql(None)
+            .try_build_sql(None)
             .unwrap_err();
         assert!(matches!(err_empty_update, Error::InvalidQuery(_)));
 
         // Empty conflict columns list is invalid
         let err_empty_cols = InsertBuilder::<DummyEntity, _>::new(sample_create())
             .on_conflict_do_nothing(ConflictTarget::columns(Vec::<&str>::new()))
-            .build_sql(None)
+            .try_build_sql(None)
             .unwrap_err();
         assert!(matches!(err_empty_cols, Error::InvalidQuery(_)));
 
         // Empty or NUL-containing WHERE predicate is invalid
         let err_empty_pred = InsertBuilder::<DummyEntity, _>::new(sample_create())
             .on_conflict_do_nothing(ConflictTarget::columns_where(["email"], "   "))
-            .build_sql(None)
+            .try_build_sql(None)
             .unwrap_err();
         assert!(matches!(err_empty_pred, Error::InvalidQuery(_)));
 
         let err_nul_pred = InsertBuilder::<DummyEntity, _>::new(sample_create())
             .on_conflict_do_nothing(ConflictTarget::columns_where(["email"], "a = 1\0"))
-            .build_sql(None)
+            .try_build_sql(None)
             .unwrap_err();
         assert!(matches!(err_nul_pred, Error::InvalidQuery(_)));
 
         // Empty or NUL identifier in constraint/column is rejected
         let err_empty_constraint = InsertBuilder::<DummyEntity, _>::new(sample_create())
             .on_conflict_do_nothing(ConflictTarget::constraint(""))
-            .build_sql(None)
+            .try_build_sql(None)
             .unwrap_err();
         assert!(matches!(err_empty_constraint, Error::InvalidQuery(_)));
 
         let err_nul_col = InsertBuilder::<DummyEntity, _>::new(sample_create())
             .on_conflict_do_update(ConflictTarget::columns(["email"]), ["bad\0col"])
-            .build_sql(None)
+            .try_build_sql(None)
             .unwrap_err();
         assert!(matches!(err_nul_col, Error::InvalidQuery(_)));
     }
@@ -925,5 +1040,147 @@ mod tests {
             .build_sql(None)
             .unwrap();
         assert!(empty_valid.is_none());
+    }
+
+    struct DummyJob;
+
+    impl Selectable for DummyJob {
+        const COLUMN_NAMES: &'static [&'static str] = &["id", "name", "priority", "created_at"];
+
+        fn from_row(_row: &crate::Row) -> Result<Self, Error> {
+            Ok(Self)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Domain for DummyJob {
+        const PK_FIELD_NAME: &'static str = "id";
+        const TABLE_NAME: &'static str = "jobs";
+        type PrimaryKey = i32;
+
+        async fn save<E: Executor>(&self, _executor: &E) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    struct DummyCreateJob {
+        name: String,
+        priority: i32,
+    }
+
+    impl Creatable for DummyCreateJob {
+        fn get_columns(&self) -> &str {
+            "(\"name\",\"priority\")"
+        }
+
+        fn get_insert_sql(&self) -> &str {
+            "($1,$2)"
+        }
+
+        fn get_batch_insert_sql(&self, idx: usize) -> String {
+            format!("(${},${})", idx * 2 + 1, idx * 2 + 2)
+        }
+
+        fn get_values(&self) -> Vec<Value> {
+            vec![self.name.clone().into_value(), self.priority.into_value()]
+        }
+
+        fn get_batch_values(&self, _idx: usize) -> Vec<Value> {
+            self.get_values()
+        }
+    }
+
+    #[test]
+    fn test_insert_builder_set_raw_append_override_and_renumber() {
+        let priority_field: Field<i32> = Field::new("priority", "jobs", false);
+        let created_at_field: Field<String> = Field::new("created_at", "jobs", false);
+        let note_field: Field<String> = Field::new("note", "jobs", false);
+
+        // Append new columns (now() and parameterized CASE)
+        let appended = InsertBuilder::<DummyJob, _>::new(DummyCreateJob {
+            name: "alpha".to_string(),
+            priority: 1,
+        })
+        .set_raw(created_at_field, "now()", vec![])
+        .set_raw(
+            note_field,
+            "CASE WHEN {} THEN {} ELSE 'std' END",
+            vec![true.into_value(), "vip".to_string().into_value()],
+        )
+        .try_build_sql(Some("\"id\""))
+        .unwrap();
+        assert_eq!(
+            appended.sql,
+            "INSERT INTO jobs (\"name\", \"priority\", \"created_at\", \"note\") VALUES ($1, $2, (now()), (CASE WHEN $3 THEN $4 ELSE 'std' END)) RETURNING \"id\""
+        );
+        assert_eq!(appended.values.len(), 4);
+
+        // Override existing Creatable column ("priority") in-place without duplicating column name
+        let overridden = InsertBuilder::<DummyJob, _>::new(DummyCreateJob {
+            name: "beta".to_string(),
+            priority: 0,
+        })
+        .set_raw(
+            priority_field,
+            "CASE WHEN $1 THEN $2 ELSE 1 END",
+            vec![true.into_value(), 10i32.into_value()],
+        )
+        .set_raw(created_at_field, "now()", vec![])
+        .try_build_sql(None)
+        .unwrap();
+        assert_eq!(
+            overridden.sql,
+            "INSERT INTO jobs (\"name\", \"priority\", \"created_at\") VALUES ($1, (CASE WHEN $2 THEN $3 ELSE 1 END), (now()))"
+        );
+        assert_eq!(overridden.values.len(), 3);
+
+        // set_raw composes with ON CONFLICT DO NOTHING and DO UPDATE, and set_raw-added columns
+        // satisfy the update_columns subset validation.
+        let updated_at_field: Field<String> = Field::new("updated_at", "jobs", false);
+        let raw_do_nothing = InsertBuilder::<DummyJob, _>::new(DummyCreateJob {
+            name: "gamma".to_string(),
+            priority: 1,
+        })
+        .set_raw(updated_at_field, "now()", vec![])
+        .on_conflict_do_nothing(ConflictTarget::columns(["name"]))
+        .try_build_sql(Some("\"id\""))
+        .unwrap();
+        assert_eq!(
+            raw_do_nothing.sql,
+            "INSERT INTO jobs (\"name\", \"priority\", \"updated_at\") VALUES ($1, $2, (now())) ON CONFLICT (\"name\") DO NOTHING RETURNING \"id\""
+        );
+
+        let raw_do_update = InsertBuilder::<DummyJob, _>::new(DummyCreateJob {
+            name: "gamma".to_string(),
+            priority: 2,
+        })
+        .set_raw(updated_at_field, "now()", vec![])
+        .on_conflict_do_update(
+            ConflictTarget::columns(["name"]),
+            ["priority", "updated_at"],
+        )
+        .try_build_sql(Some("\"id\""))
+        .unwrap();
+        assert_eq!(
+            raw_do_update.sql,
+            "INSERT INTO jobs (\"name\", \"priority\", \"updated_at\") VALUES ($1, $2, (now())) ON CONFLICT (\"name\") DO UPDATE SET \"priority\" = EXCLUDED.\"priority\", \"updated_at\" = EXCLUDED.\"updated_at\" RETURNING \"id\""
+        );
+
+        // Placeholder mismatch or comment/unbalanced-paren injection returns InvalidQuery
+        let invalid = InsertBuilder::<DummyJob, _>::new(DummyCreateJob {
+            name: "bad".to_string(),
+            priority: 1,
+        })
+        .set_raw(created_at_field, "now() + {}", vec![])
+        .try_build_sql(None);
+        assert!(matches!(invalid, Err(Error::InvalidQuery(_))));
+
+        let invalid_comment = InsertBuilder::<DummyJob, _>::new(DummyCreateJob {
+            name: "bad".to_string(),
+            priority: 1,
+        })
+        .set_raw(created_at_field, "now() -- comment", vec![])
+        .try_build_sql(None);
+        assert!(matches!(invalid_comment, Err(Error::InvalidQuery(_))));
     }
 }

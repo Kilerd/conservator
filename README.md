@@ -80,7 +80,7 @@ Notes:
 - `sslmode=verify-ca` requires an explicit PEM file path via `sslrootcert` (omitting it returns `Error::UrlParse` so public CAs are never trusted without hostname verification).
 - `sslnegotiation=postgres` and `sslnegotiation=direct` are accepted (`direct` falls back to standard PostgreSQL `SSLRequest` negotiation without weakening TLS verification, and requires `require`, `verify-ca`, or `verify-full`, matching `libpq`); other values or weak `sslmode` combinations return `Error::UrlParse`.
 - `channel_binding=disable|prefer|require` is mapped to `deadpool_postgres::Config::channel_binding` (and explicitly forwarded into `tokio_postgres::Config` alongside `target_session_attrs` and `load_balance_hosts`).
-- **MSRV note for `tls-rustls`**: Enabling `tls-rustls` pulls in `tokio-postgres-rustls` `0.14` → `sha2` `0.11`, whose newer patch releases (`0.11.1+`) require Rust 1.88. Downstream workspaces using Cargo `resolver = "2"` on Rust 1.85–1.87 should switch to `resolver = "3"` (or `incompatible-rust-versions = "fallback"`) or pin `sha2 = "=0.11.0"` (`cargo update -p sha2 --precise 0.11.0`).
+- **MSRV note for `tls-rustls`**: Enabling `tls-rustls` pulls in `tokio-postgres-rustls` `0.14` → `sha2` `0.11`, whose newer `0.11.x` patch releases require Rust 1.88. Downstream workspaces using Cargo `resolver = "2"` on Rust 1.85–1.87 should switch to `resolver = "3"` (or `incompatible-rust-versions = "fallback"`) or pin `sha2 = "=0.11.0"` (`cargo update -p sha2 --precise 0.11.0`).
 - Unsupported `libpq` security/routing parameters (`sslcert`, `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`, `host`) return `Error::UrlParse` rather than being silently ignored; remove them from the URL and use `PooledConnection::from_config` / `from_config_with_tls` instead.
 - For client certificates (mTLS) or advanced `rustls` settings, pass a custom connector via `PooledConnection::from_url_with_tls(url, tls)` or `PooledConnection::from_config_with_tls(config, tls)`. When constructing a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider(...)` so applications with multiple crypto providers in their dependency graph do not panic.
 
@@ -232,9 +232,10 @@ let pk = CreateUser { name: "test".into(), email: "a@b.com".into() }
     .returning_pk(&pool)
     .await?;
 
-// Single insert - returning entity
+// Single insert - returning entity (with optional per-column SQL expressions via set_raw)
 let user = CreateUser { name: "test".into(), email: "a@b.com".into() }
     .insert::<User>()
+    .set_raw(User::COLUMNS.created_at, "now()", vec![])
     .returning_entity(&pool)
     .await?;
 
@@ -245,12 +246,14 @@ let maybe_user = CreateUser { name: "test".into(), email: "a@b.com".into() }
     .returning_entity_optional(&pool)
     .await?;
 
-// Partial unique index or named constraint target + DO UPDATE (upsert)
+// Upsert refreshing a server-side timestamp via set_raw + EXCLUDED (recommended pattern:
+// columns added via set_raw are part of the effective INSERT list validated by on_conflict_do_update)
 let upserted = CreateUser { name: "updated".into(), email: "a@b.com".into() }
     .insert::<User>()
+    .set_raw(User::COLUMNS.updated_at, "now()", vec![])
     .on_conflict_do_update(
         ConflictTarget::columns_where(["email"], "deleted_at IS NULL"),
-        ["name"],
+        ["name", "updated_at"],
     )
     .returning_entity(&pool)
     .await?;
@@ -266,9 +269,9 @@ let pks = User::insert_many(vec![
 .await?;  // Vec<i32>
 ```
 
-**Notes on `ON CONFLICT`:**
-- `ConflictTarget::columns_where` / `ConflictTarget::ColumnsWhere` only accept `&'static str` predicates so runtime strings cannot be interpolated into SQL.
-- Every column in `on_conflict_do_update`'s `update_columns` must be present in the `Creatable` `INSERT` column list (validated at build time with `Error::InvalidQuery`): in PostgreSQL, `EXCLUDED` evaluates omitted columns to their column default or `NULL`, which would silently overwrite existing data.
+**Notes on `ON CONFLICT` & `set_raw`:**
+- `ConflictTarget::columns_where` / `ConflictTarget::ColumnsWhere` and `InsertBuilder::set_raw` only accept `&'static str` SQL templates so runtime strings cannot be interpolated into SQL.
+- Every column in `on_conflict_do_update`'s `update_columns` must be present in the effective `INSERT` column list (`Creatable` columns plus any columns added via `.set_raw(...)`, validated at build time with `Error::InvalidQuery`): in PostgreSQL, `EXCLUDED` evaluates omitted columns to their column default or `NULL`, which would silently overwrite existing data.
 - PostgreSQL rejects a single `INSERT ... ON CONFLICT DO UPDATE` statement that affects the same target row twice in one batch with SQLSTATE `21000` (`SqlState::CARDINALITY_VIOLATION` — *"cannot affect row a second time"*). Deduplicate input rows by the conflict key before calling `insert_many(...).on_conflict_do_update(...)` (`on_conflict_do_nothing` is unaffected).
 
 ### UPDATE
@@ -276,16 +279,31 @@ let pks = User::insert_many(vec![
 #### Query Builder Style
 
 ```rust
-// Type-safe update - must have both SET and FILTER
-let rows = User::update()
+// Type-safe update - supports .set(), optional .set_if_some(), static raw SQL .set_raw(),
+// and .execute() / .returning_all() (any Executor) or .returning_optional() (TransactionalExecutor only)
+let updated_rows = User::update()
     .set(User::COLUMNS.name, "new_name".to_string())
-    .set(User::COLUMNS.email, "new@email.com".to_string())
+    .set_if_some(User::COLUMNS.email, maybe_email)
+    .set_raw(User::COLUMNS.updated_at, "now()", vec![])
     .filter(User::COLUMNS.id.eq(1))
-    .execute(&pool)
+    .returning_all(&pool)
     .await?;
+
+// Single-row UPDATE ... RETURNING inside a transaction (rollback atomically on Err(Error::TooManyRows))
+let mut conn = pool.get().await?;
+let tx = conn.begin().await?;
+let updated: Option<User> = User::update()
+    .set(User::COLUMNS.name, "new_name".to_string())
+    .filter(User::COLUMNS.id.eq(1))
+    .returning_optional(&tx)
+    .await?;
+tx.commit().await?;
 ```
 
-**Note:** `UpdateBuilder` uses type-state pattern to ensure you must call both `.set()` and `.filter()` before `.execute()`.
+**Notes:**
+- `UpdateBuilder` uses the type-state pattern to ensure you must call both `.set()` (or `.set_raw()`) and `.filter()` before `.execute()` / `.returning_*()`. `.set_if_some()` preserves the current `SET` typestate for ergonomic optional PATCH updates.
+- `.returning_optional(&tx)` requires a `TransactionalExecutor` (`Transaction` or savepoint) so an unexpected `Err(Error::TooManyRows(n))` can be rolled back instead of silently committing multi-row changes under autocommit. Outside a transaction, use `.returning_all(&pool)`.
+- `.set_raw()` accepts only trusted static `&'static str` templates (wrapped in parentheses; comments `--` / `/* ... */`, `;`, and unbalanced parentheses return `Error::InvalidQuery`). Pass dynamic values or keys (such as dynamic JSONB keys) as bound parameters in `values`.
 
 #### Active Record Style
 
@@ -300,14 +318,24 @@ user.update(&pool).await?;  // Updates all non-PK fields
 ### DELETE
 
 ```rust
-// Type-safe delete - must have FILTER
-let rows = User::delete()
+// Type-safe delete - must have FILTER; supports .execute(), .returning_all() (any Executor),
+// and .returning_optional(&tx) (TransactionalExecutor only)
+let deleted_rows = User::delete()
     .filter(User::COLUMNS.id.eq(1))
-    .execute(&pool)
+    .returning_all(&pool)
     .await?;
+
+// Or inside a transaction when asserting at most one deleted row:
+let mut conn = pool.get().await?;
+let tx = conn.begin().await?;
+let deleted: Option<User> = User::delete()
+    .filter(User::COLUMNS.id.eq(1))
+    .returning_optional(&tx)
+    .await?;
+tx.commit().await?;
 ```
 
-**Note:** `DeleteBuilder` uses type-state pattern to ensure you must call `.filter()` before `.execute()`.
+**Note:** `DeleteBuilder` uses the type-state pattern to ensure you must call `.filter()` before `.execute()` / `.returning_*()`. Like `UpdateBuilder`, `DeleteBuilder::returning_optional` requires a `TransactionalExecutor` (`Transaction` / savepoint); use `returning_all` outside a transaction.
 
 ## Transactions
 
@@ -361,12 +389,36 @@ User::COLUMNS.id.gte(10)         // id >= $1
 User::COLUMNS.id.lt(100)         // id < $1
 User::COLUMNS.id.lte(100)        // id <= $1
 
-// String operations
-User::COLUMNS.name.like("John%") // name LIKE $1
+// String operations (on Field<String> and Field<Option<String>>)
+User::COLUMNS.name.like("John%")                         // "name" LIKE $1
+User::COLUMNS.name.ilike("john%")                        // "name" ILIKE $1
+User::COLUMNS.name.ilike_escaped(r"%100\%\_%", '\\')     // "name" ILIKE $1 ESCAPE $2
+User::COLUMNS.name.ilike_contains("100%_real")           // escapes %, _, \ automatically
 
-// Range operations
-User::COLUMNS.id.between(1, 100) // id BETWEEN $1 AND $2
-User::COLUMNS.id.in_list(vec![1, 2, 3]) // id IN ($1, $2, $3)
+// Range & set operations
+User::COLUMNS.id.between(1, 100)                         // "id" BETWEEN $1 AND $2
+User::COLUMNS.id.in_list(vec![1, 2, 3])                  // "id" IN ($1, $2, $3) (empty vec -> FALSE)
+User::COLUMNS.id.eq_any(vec![1, 2, 3])                   // "id" = ANY($1) (single array param)
+
+// Composite tuple cursor comparisons (keyset pagination)
+use conservator::{Expression, IntoValue, tuple2};
+tuple2(User::COLUMNS.created_at, User::COLUMNS.id).lt((last_ts, last_id))
+// ("created_at", "id") < ($1, $2)
+
+// Parameterized raw SQL predicates (EXISTS subqueries, JSONB operators; static &'static str
+// template only — pass dynamic keys/values via bound params; comments, semicolons, and unbalanced
+// parentheses are rejected with Error::InvalidQuery; output is wrapped in parens)
+Expression::raw(
+    "\"spec\"->>{} IS DISTINCT FROM {}",
+    vec!["archived".to_string().into_value(), "true".to_string().into_value()],
+)
+
+// Count & existence checks on SelectBuilder
+// Note: count() and exists() ignore ORDER BY, LIMIT, and OFFSET.
+// To check whether a next page exists, do NOT call `.offset(n).exists(&pool)` — fetch
+// `page_size + 1` rows (`.limit(page_size + 1).all(&pool)`) or probe `.limit(1).offset(n).all(&pool)`.
+let total: i64 = User::select().filter(User::COLUMNS.active.eq(true)).count(&pool).await?;
+let any: bool = User::select().filter(User::COLUMNS.active.eq(true)).exists(&pool).await?;
 
 // NULL checks (only for Option<T> fields)
 User::COLUMNS.deleted_at.is_null()     // deleted_at IS NULL

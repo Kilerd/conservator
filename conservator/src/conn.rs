@@ -2,7 +2,7 @@
 //!
 //! 提供基于 `deadpool-postgres` 的连接池管理
 
-use crate::{Error, Executor};
+use crate::{Error, Executor, TransactionalExecutor};
 use async_trait::async_trait;
 use deadpool_postgres::{Config, Pool, Runtime};
 use std::collections::{BTreeMap, HashMap};
@@ -1759,6 +1759,8 @@ impl<'a> Executor for Transaction<'a> {
         crate::executor::handle_query_opt(tx, query, params, rows).await
     }
 }
+
+impl<'a> TransactionalExecutor for Transaction<'a> {}
 
 /// 为 `PooledConnection` 实现 `Executor` trait
 ///
