@@ -31,6 +31,7 @@ pub struct CreateUser {
 use conservator::PooledConnection;
 
 // Plain / default (supports ?sslmode=disable|prefer|require|verify-full, application_name, connect_timeout)
+// PooledConnection implements Clone (cheap Arc clone for shared app state) and credential-safe Debug.
 let pool = PooledConnection::from_url("postgres://user:pass@localhost:5432/db")?;
 
 // With feature `tls-rustls` enabled (uses rustls + webpki-roots):

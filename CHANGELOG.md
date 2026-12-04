@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **TLS support via `tls-rustls` feature**: Added opt-in `rustls` TLS support (`tokio-postgres-rustls`, `rustls` with `ring`, and `webpki-roots`), re-exporting `MakeRustlsConnect` when enabled.
 - **URL `sslmode` & connection query parsing**: `PooledConnection::from_url` now parses `sslmode` (`disable`, `prefer`, `require`, `verify-full`), `application_name`, and `connect_timeout`.
 - **Custom TLS constructors**: Added `PooledConnection::from_config_with_tls`, `PooledConnection::from_url_with_tls`, `SslMode`, and `Error::Tls`.
+- **`Clone` and credential-safe `Debug` for pool/connection types**: `PooledConnection` now implements `Clone` and custom `Debug` (reporting pool status metrics only, never leaking connection URLs or passwords); `Connection` and `Transaction` also implement credential-safe `Debug`.
+
+### Fixed
+- **`deadpool-postgres` 0.14.2 compatibility**: Removed direct `deadpool = "0.12"` dependency and switched `Error::CreatePool` to `deadpool_postgres::CreatePoolError`, eliminating version conflicts when downstream crates resolve `deadpool-postgres` 0.14.2 (which depends on `deadpool` 0.13).
 
 ### Fixed
 - **`#[sql]` named parameter parser**: Replaced regex/string replacement with a single-pass lexical scanner that assigns deterministic parameter indices, reuses placeholders for repeated parameters, prevents prefix collisions (e.g., `:user` vs `:user_id`), handles parameters at the start of SQL strings, and ignores colons inside string literals, quoted identifiers, comments, dollar-quoted strings, array slices, and PostgreSQL `::` type casts.

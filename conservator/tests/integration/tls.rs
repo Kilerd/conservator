@@ -49,6 +49,24 @@ async fn test_from_url_sslmode_disable_prefer_and_query_params() {
     .unwrap();
     let val: i32 = pool_explicit.query_scalar("SELECT 2", &[]).await.unwrap();
     assert_eq!(val, 2);
+
+    // PooledConnection is Clone and safe to share across tasks; Debug never leaks credentials
+    let cloned = pool_explicit.clone();
+    let pool_dbg = format!("{:?}", cloned);
+    assert!(pool_dbg.contains("PooledConnection"));
+    assert!(!pool_dbg.contains("postgres:postgres"));
+
+    let mut conn = cloned.get().await.unwrap();
+    let conn_dbg = format!("{:?}", conn);
+    assert!(conn_dbg.contains("Connection"));
+    assert!(!conn_dbg.contains("postgres"));
+
+    let tx = conn.begin().await.unwrap();
+    let tx_dbg = format!("{:?}", tx);
+    assert!(tx_dbg.contains("Transaction"));
+    let val_tx: i32 = tx.query_scalar("SELECT 3", &[]).await.unwrap();
+    assert_eq!(val_tx, 3);
+    tx.commit().await.unwrap();
 }
 
 #[cfg(feature = "tls-rustls")]

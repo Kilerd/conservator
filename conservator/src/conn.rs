@@ -5,6 +5,7 @@
 use crate::{Error, Executor};
 use async_trait::async_trait;
 use deadpool_postgres::{Config, Pool, Runtime};
+use std::fmt;
 use std::time::Duration;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 use tokio_postgres::{NoTls, Row, Socket, types::FromSql, types::ToSql};
@@ -149,9 +150,24 @@ pub(crate) fn quote_pg_ident(ident: &str) -> Result<String, Error> {
 
 /// 连接池包装器
 ///
-/// 提供便捷的方法来创建和管理 PostgreSQL 连接池
+/// 提供便捷的方法来创建和管理 PostgreSQL 连接池。
+/// `PooledConnection` 内部基于引用计数（`Arc`），可以低成本 `Clone` 并放入共享应用状态。
+/// 其 `Debug` 实现仅输出连接池状态统计，不会打印连接串或密码。
+#[derive(Clone)]
 pub struct PooledConnection {
     pool: Pool,
+}
+
+impl fmt::Debug for PooledConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let status = self.pool.status();
+        f.debug_struct("PooledConnection")
+            .field("size", &status.size)
+            .field("available", &status.available)
+            .field("waiting", &status.waiting)
+            .field("max_size", &status.max_size)
+            .finish()
+    }
 }
 
 impl PooledConnection {
@@ -356,6 +372,14 @@ pub struct Connection {
     client: deadpool_postgres::Client,
 }
 
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("closed", &self.client.is_closed())
+            .finish()
+    }
+}
+
 impl Connection {
     /// 开始事务
     ///
@@ -396,6 +420,12 @@ impl Connection {
 /// 封装了 PostgreSQL 事务，带有明确的生命周期
 pub struct Transaction<'a> {
     inner: deadpool_postgres::Transaction<'a>,
+}
+
+impl fmt::Debug for Transaction<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Transaction").finish_non_exhaustive()
+    }
 }
 
 impl<'a> Transaction<'a> {
@@ -765,6 +795,31 @@ mod tests {
             PooledConnection::from_url("postgres://u:p@localhost:5432/db?sslmode=prefer").is_ok()
         );
         assert!(PooledConnection::from_url("postgres://u:p@localhost:5432/db").is_ok());
+    }
+
+    #[test]
+    fn test_pooled_connection_clone_and_debug_redacts_credentials() {
+        let pool = PooledConnection::from_url(
+            "postgres://alice:s3cr3t_p4ssw0rd@db.example.com:5432/mydb?sslmode=disable",
+        )
+        .unwrap();
+        let cloned = pool.clone();
+
+        let debug_str = format!("{:?}", cloned);
+        assert!(debug_str.contains("PooledConnection"));
+        assert!(debug_str.contains("max_size"));
+        assert!(
+            !debug_str.contains("s3cr3t_p4ssw0rd"),
+            "Debug output must not leak password: {debug_str}"
+        );
+        assert!(
+            !debug_str.contains("alice"),
+            "Debug output must not leak username: {debug_str}"
+        );
+        assert!(
+            !debug_str.contains("db.example.com"),
+            "Debug output must not leak host/URL: {debug_str}"
+        );
     }
 
     #[cfg(not(feature = "tls-rustls"))]

@@ -28,6 +28,7 @@ use conservator::PooledConnection;
 
 // Create connection pool from URL (supports ?sslmode=disable|prefer|require|verify-full,
 // application_name, and connect_timeout)
+// PooledConnection is Clone (Arc-backed) and implements safe Debug without exposing credentials.
 let pool = PooledConnection::from_url("postgres://user:pass@localhost:5432/dbname")?;
 
 // Get a connection
