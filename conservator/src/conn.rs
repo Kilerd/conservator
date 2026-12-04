@@ -827,14 +827,12 @@ mod tests {
     fn test_from_url_require_and_verify_full_fail_without_tls_feature() {
         let err_req =
             PooledConnection::from_url("postgres://u:p@localhost:5432/db?sslmode=require")
-                .err()
-                .expect("expected TLS error when tls-rustls feature is disabled");
+                .expect_err("expected TLS error when tls-rustls feature is disabled");
         assert!(matches!(err_req, Error::Tls(_)));
 
         let err_full =
             PooledConnection::from_url("postgres://u:p@localhost:5432/db?sslmode=verify-full")
-                .err()
-                .expect("expected TLS error when tls-rustls feature is disabled");
+                .expect_err("expected TLS error when tls-rustls feature is disabled");
         assert!(matches!(err_full, Error::Tls(_)));
 
         let mut cfg = Config::new();
@@ -842,8 +840,7 @@ mod tests {
         cfg.dbname = Some("db".to_string());
         cfg.ssl_mode = Some(deadpool_postgres::SslMode::Require);
         let err_cfg = PooledConnection::from_config(cfg)
-            .err()
-            .expect("expected TLS error for Config with SslMode::Require without tls-rustls");
+            .expect_err("expected TLS error for Config with SslMode::Require without tls-rustls");
         assert!(matches!(err_cfg, Error::Tls(_)));
     }
 
