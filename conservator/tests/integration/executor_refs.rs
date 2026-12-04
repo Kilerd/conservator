@@ -332,3 +332,73 @@ async fn test_mixed_executor_types() {
     let updated = User::fetch_one_by_pk(&user1.id, &pool).await.unwrap();
     assert_eq!(updated.name, "Franklin");
 }
+
+/// Test that raw `tokio_postgres::Client` and `tokio_postgres::Transaction` `Executor::query_scalar`
+/// return `Error::RowNotFound` on 0 rows and `Error::TooManyRows(n)` on multiple rows (not
+/// `Error::Postgres` from tokio-postgres's inherent `query_opt`).
+#[tokio::test]
+async fn test_raw_tokio_postgres_client_and_transaction_query_scalar_errors() {
+    let pool = create_test_pool().await;
+    let mut conn = pool.get().await.unwrap();
+
+    // Empty table on raw tokio_postgres::Client -> Error::RowNotFound
+    {
+        let raw_client: &tokio_postgres::Client = conn.client();
+        let err_empty = Executor::query_scalar::<String>(raw_client, "SELECT name FROM users", &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_empty, conservator::Error::RowNotFound),
+            "expected Error::RowNotFound on raw tokio_postgres::Client, got: {err_empty:?}"
+        );
+    }
+
+    // Insert two rows
+    for (name, email) in [("One", "one@example.com"), ("Two", "two@example.com")] {
+        CreateUser {
+            name: name.to_string(),
+            email: email.to_string(),
+        }
+        .insert::<User>()
+        .returning_pk(&conn)
+        .await
+        .unwrap();
+    }
+
+    // Multiple rows on raw tokio_postgres::Client -> Error::TooManyRows(2)
+    {
+        let raw_client: &tokio_postgres::Client = conn.client();
+        let err_multi = Executor::query_scalar::<String>(raw_client, "SELECT name FROM users", &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_multi, conservator::Error::TooManyRows(2)),
+            "expected Error::TooManyRows(2) on raw tokio_postgres::Client, got: {err_multi:?}"
+        );
+    }
+
+    // Raw tokio_postgres::Transaction -> Error::RowNotFound on 0 rows, Error::TooManyRows(2) on 2 rows
+    {
+        let tx = conn.begin().await.unwrap();
+        let raw_tx: &tokio_postgres::Transaction<'_> = tx.inner();
+
+        let err_tx_empty =
+            Executor::query_scalar::<String>(raw_tx, "SELECT name FROM users WHERE id = -1", &[])
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(err_tx_empty, conservator::Error::RowNotFound),
+            "expected Error::RowNotFound on raw tokio_postgres::Transaction, got: {err_tx_empty:?}"
+        );
+
+        let err_tx_multi = Executor::query_scalar::<String>(raw_tx, "SELECT name FROM users", &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_tx_multi, conservator::Error::TooManyRows(2)),
+            "expected Error::TooManyRows(2) on raw tokio_postgres::Transaction, got: {err_tx_multi:?}"
+        );
+
+        tx.rollback().await.unwrap();
+    }
+}

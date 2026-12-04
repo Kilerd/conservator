@@ -121,6 +121,27 @@ async fn server_prepared_statement_sqls(conn: &conservator::Connection) -> Vec<S
     sqls
 }
 
+async fn server_prepared_statement_name_for(
+    conn: &conservator::Connection,
+    sql_fragment: &str,
+) -> Option<String> {
+    let msgs = conn
+        .client()
+        .simple_query("SELECT name, statement FROM pg_prepared_statements")
+        .await
+        .unwrap();
+    for msg in msgs {
+        if let SimpleQueryMessage::Row(row) = msg {
+            let name = row.get(0).unwrap();
+            let stmt = row.get(1).unwrap();
+            if stmt.contains(sql_fragment) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[tokio::test]
 async fn test_statement_cache_enabled_by_default_reuses_and_clears_server_statements() {
     let pool = setup_test_db(true).await;
@@ -667,6 +688,9 @@ async fn test_execute_insert_returning_star_0a000_retry_inserts_exactly_once() {
         .unwrap();
     assert_eq!(inserted_before, 1);
     assert_eq!(conn.client().statement_cache.size(), 1);
+    let stmt_name_before = server_prepared_statement_name_for(&conn, "INSERT INTO items")
+        .await
+        .expect("INSERT ... RETURNING * should be prepared on PostgreSQL before DDL");
 
     // Run DDL so the cached INSERT ... RETURNING * plan hits SQLSTATE 0A000 at Bind time
     conn.client()
@@ -681,6 +705,14 @@ async fn test_execute_insert_returning_star_0a000_retry_inserts_exactly_once() {
         .await
         .unwrap();
     assert_eq!(inserted_after, 1);
+
+    let stmt_name_after = server_prepared_statement_name_for(&conn, "INSERT INTO items")
+        .await
+        .expect("INSERT ... RETURNING * should be re-prepared on PostgreSQL after 0A000 retry");
+    assert_ne!(
+        stmt_name_before, stmt_name_after,
+        "0A000 recovery must have evicted the stale statement ({stmt_name_before}) and prepared a new one"
+    );
 
     let count_after: i64 = conn
         .query_scalar(

@@ -31,10 +31,12 @@ pub struct CreateUser {
 use conservator::PooledConnection;
 
 // Plain / default (omitted sslmode always uses NoTls, even when `tls-rustls` is enabled)
-// Query params: sslmode=disable|prefer|require|verify-ca|verify-full, sslrootcert=<pem>,
-// application_name=<name>, connect_timeout=<seconds> (0 disables timeout).
-// Unsupported libpq security/routing params (sslrootcert=system, sslcert, sslkey, sslpassword,
-// sslcrl, sslcrldir, sslnegotiation, channel_binding, host) return Error::UrlParse.
+// Query params: sslmode=disable|prefer|require|verify-ca|verify-full, sslrootcert=<pem>|system
+// (system maps to bundled webpki-roots), sslnegotiation=postgres|direct (direct falls back to
+// SSLRequest), channel_binding=disable|prefer|require, application_name=<name>,
+// connect_timeout=<seconds> (0 disables timeout).
+// Unsupported libpq security/routing params (sslcert, sslkey, sslpassword, sslcrl, sslcrldir,
+// host) return Error::UrlParse (use from_config / from_config_with_tls instead).
 // PooledConnection implements Clone (cheap Arc clone for shared app state) and credential-safe Debug.
 let pool = PooledConnection::from_url("postgres://user:pass@localhost:5432/db")?;
 

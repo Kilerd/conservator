@@ -76,7 +76,10 @@ let private_ca_pool = PooledConnection::from_url(
 
 Notes:
 - `connect_timeout=0` disables the connection timeout (matching `libpq`).
-- `sslrootcert=system` is explicitly rejected with `Error::UrlParse` (omit `sslrootcert` to use bundled `webpki-roots`, pass an explicit PEM file path, or use `from_url_with_tls`). Unsupported `libpq` security/routing parameters (`sslcert`, `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`, `sslnegotiation`, `channel_binding`, `host`) also return `Error::UrlParse` rather than being silently ignored.
+- `sslrootcert=system` is accepted and mapped to bundled Mozilla `webpki-roots` (same CA set as omitting `sslrootcert` under `verify-ca`/`verify-full`, and enabling `webpki-roots` CA verification under `require`; unlike `libpq`, it does not read the OS trust store).
+- `sslnegotiation=postgres` and `sslnegotiation=direct` are accepted (`direct` falls back to standard PostgreSQL `SSLRequest` negotiation without weakening TLS verification); other values return `Error::UrlParse`.
+- `channel_binding=disable|prefer|require` is mapped to `deadpool_postgres::Config::channel_binding`.
+- Unsupported `libpq` security/routing parameters (`sslcert`, `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`, `host`) return `Error::UrlParse` rather than being silently ignored; remove them from the URL and use `PooledConnection::from_config` / `from_config_with_tls` instead.
 - For client certificates (mTLS) or advanced `rustls` settings, pass a custom connector via `PooledConnection::from_url_with_tls(url, tls)` or `PooledConnection::from_config_with_tls(config, tls)`. When constructing a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider(...)` so applications with multiple crypto providers in their dependency graph do not panic.
 
 #### Prepared Statement Caching

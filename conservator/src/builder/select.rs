@@ -201,22 +201,23 @@ impl RowLock {
         ))
     }
 
-    fn to_sql_unchecked(&self, primary_table: &str) -> Option<String> {
+    fn to_sql_unchecked(&self, primary_table: &str) -> String {
         let of_clause = match &self.of_tables {
-            Some(tables) if tables.is_empty() => return None,
-            Some(tables) => tables
+            Some(tables) if !tables.is_empty() => tables
                 .iter()
                 .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
                 .collect::<Vec<_>>()
                 .join(", "),
-            None => effective_relation_name(primary_table).to_string(),
+            // Never silently drop row locking in unchecked `build()` if an empty `OF` list
+            // was passed; fall back to locking the primary table (matching `.lock()`).
+            _ => effective_relation_name(primary_table).to_string(),
         };
-        Some(format!(
+        format!(
             "{} OF {}{}",
             self.strength.to_sql(),
             of_clause,
             self.wait.to_sql_suffix()
-        ))
+        )
     }
 }
 
@@ -473,7 +474,8 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     ///
     /// Passing an empty list, an empty name, or a name containing NUL bytes causes
     /// [`Self::try_build`] / query execution to return [`crate::Error::InvalidQuery`].
-    /// Unchecked [`Self::build`] omits the locking clause if the `OF` list is empty.
+    /// Unchecked [`Self::build`] falls back to `OF <primary_table>` if the `OF` list is empty so
+    /// row locking is never silently dropped.
     ///
     /// See [`Self::lock`] for PostgreSQL restrictions with `DISTINCT`, `GROUP BY`, and
     /// outer joins.
@@ -770,15 +772,16 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     /// 如需在构建阶段校验行锁与 `DISTINCT` / `GROUP BY` / 外连接的组合限制，请使用 [`Self::try_build`]。
     ///
     /// Note: `build()` does not return `Result`; if an empty `lock_of([])` / `for_update_of([])`
-    /// list was supplied, `build()` omits the locking clause (whereas [`Self::try_build`],
-    /// [`Self::one`], [`Self::all`], and [`Self::optional`] return [`crate::Error::InvalidQuery`]).
+    /// list was supplied, `build()` falls back to `OF <primary_table>` so row locking is never
+    /// silently dropped (whereas [`Self::try_build`], [`Self::one`], [`Self::all`], and
+    /// [`Self::optional`] return [`crate::Error::InvalidQuery`]).
     pub fn build(self) -> SqlResult {
         let limit = self.limit.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
         let offset = self.offset.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
         let lock_sql = self
             .row_lock
             .as_ref()
-            .and_then(|row_lock| row_lock.to_sql_unchecked(T::TABLE_NAME));
+            .map(|row_lock| row_lock.to_sql_unchecked(T::TABLE_NAME));
         self.build_inner(lock_sql, limit, offset)
     }
 
@@ -1354,12 +1357,16 @@ mod tests {
             .unwrap();
         assert!(ok_distinct_case.sql.ends_with("FOR UPDATE OF \"Jobs\""));
 
-        // Unchecked build() with empty lock_of([]) omits the invalid lock clause,
-        // while try_build() returns Error::InvalidQuery.
+        // Unchecked build() with empty lock_of([]) falls back to OF <primary_table> so row
+        // locking is never silently dropped, while try_build() returns Error::InvalidQuery.
         let built_empty = SelectBuilder::<TestUser>::new()
             .for_update_of(Vec::<&str>::new())
             .build();
-        assert!(!built_empty.sql.contains("FOR UPDATE"));
+        assert!(
+            built_empty.sql.ends_with("FOR UPDATE OF users"),
+            "unchecked build() must fall back to locking primary table, got: {}",
+            built_empty.sql
+        );
 
         let err_empty = SelectBuilder::<TestUser>::new()
             .for_update_of(Vec::<&str>::new())

@@ -141,8 +141,10 @@ impl Executor for tokio_postgres::Client {
     where
         T: for<'r> FromSql<'r>,
     {
-        let row = self
-            .query_opt(query, params)
+        // Use fully-qualified `Executor::query_opt` so `tokio_postgres::Client` /
+        // `Transaction` do not resolve to their inherent `query_opt` (which returns
+        // `Error::Postgres` instead of `Error::TooManyRows` on multiple rows).
+        let row = Executor::query_opt(self, query, params)
             .await?
             .ok_or(Error::RowNotFound)?;
         row.try_get(0).map_err(Error::from)
@@ -195,8 +197,10 @@ impl<'a> Executor for deadpool_postgres::Transaction<'a> {
     where
         T: for<'r> FromSql<'r>,
     {
-        let row = self
-            .query_opt(query, params)
+        // Use fully-qualified `Executor::query_opt` so `tokio_postgres::Client` /
+        // `Transaction` do not resolve to their inherent `query_opt` (which returns
+        // `Error::Postgres` instead of `Error::TooManyRows` on multiple rows).
+        let row = Executor::query_opt(self, query, params)
             .await?
             .ok_or(Error::RowNotFound)?;
         row.try_get(0).map_err(Error::from)
@@ -247,8 +251,10 @@ impl<'a> Executor for tokio_postgres::Transaction<'a> {
     where
         T: for<'r> FromSql<'r>,
     {
-        let row = self
-            .query_opt(query, params)
+        // Use fully-qualified `Executor::query_opt` so `tokio_postgres::Client` /
+        // `Transaction` do not resolve to their inherent `query_opt` (which returns
+        // `Error::Postgres` instead of `Error::TooManyRows` on multiple rows).
+        let row = Executor::query_opt(self, query, params)
             .await?
             .ok_or(Error::RowNotFound)?;
         row.try_get(0).map_err(Error::from)
@@ -299,8 +305,10 @@ impl Executor for deadpool_postgres::Client {
     where
         T: for<'r> FromSql<'r>,
     {
-        let row = self
-            .query_opt(query, params)
+        // Use fully-qualified `Executor::query_opt` so `tokio_postgres::Client` /
+        // `Transaction` do not resolve to their inherent `query_opt` (which returns
+        // `Error::Postgres` instead of `Error::TooManyRows` on multiple rows).
+        let row = Executor::query_opt(self, query, params)
             .await?
             .ok_or(Error::RowNotFound)?;
         row.try_get(0).map_err(Error::from)

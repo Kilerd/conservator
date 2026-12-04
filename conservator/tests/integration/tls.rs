@@ -525,10 +525,60 @@ echo \"ssl_key_file = 'server.key'\" >> \"$PGDATA/postgresql.conf\"\n";
         config.password = Some("postgres".to_string());
         config.dbname = Some("postgres".to_string());
         config.ssl_mode = Some(deadpool_postgres::SslMode::Require);
-        let pool_cfg = PooledConnection::from_config_with_tls(config, tls).unwrap();
+        let pool_cfg = PooledConnection::from_config_with_tls(config, tls.clone()).unwrap();
         assert!(
             query_ssl_active(&pool_cfg).await,
             "from_config_with_tls connection must be encrypted with TLS"
+        );
+
+        // 11. verify-full + sslrootcert=system + sslnegotiation=direct (hosted PostgreSQL URI format):
+        //     - from_url maps sslrootcert=system to bundled webpki-roots and accepts sslnegotiation=direct
+        //       (falling back to standard SSLRequest); against this container's self-signed CA it must
+        //       fail certificate verification rather than disabling verification.
+        //     - Because the ephemeral test container's self-signed CA is not in Mozilla webpki-roots,
+        //       we also verify the exact same URI succeeds over TLS via from_url_with_tls with the
+        //       container's CA connector.
+        let url_system_direct = format!(
+            "postgresql://postgres:postgres@localhost:{port}/postgres\
+             ?sslmode=verify-full&sslrootcert=system&sslnegotiation=direct&connect_timeout=5"
+        );
+        let pool_system_direct = PooledConnection::from_url(&url_system_direct).unwrap();
+        let err_system_direct = pool_system_direct
+            .get()
+            .await
+            .expect_err("verify-full + sslrootcert=system must reject untrusted self-signed CA");
+        assert_tls_failure(
+            &err_system_direct,
+            "sslmode=verify-full&sslrootcert=system&sslnegotiation=direct",
+        );
+
+        let pool_system_direct_custom =
+            PooledConnection::from_url_with_tls(&url_system_direct, tls).unwrap();
+        assert!(
+            query_ssl_active(&pool_system_direct_custom).await,
+            "from_url_with_tls must accept sslrootcert=system & sslnegotiation=direct and connect over TLS"
+        );
+
+        // 12. channel_binding URL parameter mapping (hosted PostgreSQL URI format):
+        //     - channel_binding=prefer negotiates TLS cleanly against the test container.
+        //     - channel_binding=require builds the pool cleanly without UrlParse rejection.
+        let url_cb_prefer = format!(
+            "postgresql://postgres:postgres@localhost:{port}/postgres\
+             ?sslmode=require&channel_binding=prefer&connect_timeout=5"
+        );
+        let pool_cb_prefer = PooledConnection::from_url(&url_cb_prefer).unwrap();
+        assert!(
+            query_ssl_active(&pool_cb_prefer).await,
+            "sslmode=require&channel_binding=prefer must connect over TLS"
+        );
+
+        let url_cb_require = format!(
+            "postgresql://postgres:postgres@localhost:{port}/postgres\
+             ?sslmode=require&channel_binding=require&connect_timeout=5"
+        );
+        assert!(
+            PooledConnection::from_url(&url_cb_require).is_ok(),
+            "sslmode=require&channel_binding=require must construct pool cleanly"
         );
     }
 }
