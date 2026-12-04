@@ -532,7 +532,36 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
         Ok(())
     }
 
-    fn build_inner(self, lock_sql: Option<String>) -> SqlResult {
+    fn resolve_limit_offset_checked(&self) -> Result<(Option<i64>, Option<i64>), crate::Error> {
+        let limit = match self.limit {
+            Some(v) => Some(i64::try_from(v).map_err(|_| {
+                crate::Error::InvalidQuery(format!(
+                    "LIMIT value {} exceeds PostgreSQL BIGINT maximum ({})",
+                    v,
+                    i64::MAX
+                ))
+            })?),
+            None => None,
+        };
+        let offset = match self.offset {
+            Some(v) => Some(i64::try_from(v).map_err(|_| {
+                crate::Error::InvalidQuery(format!(
+                    "OFFSET value {} exceeds PostgreSQL BIGINT maximum ({})",
+                    v,
+                    i64::MAX
+                ))
+            })?),
+            None => None,
+        };
+        Ok((limit, offset))
+    }
+
+    fn build_inner(
+        self,
+        lock_sql: Option<String>,
+        limit: Option<i64>,
+        offset: Option<i64>,
+    ) -> SqlResult {
         let mut sql_parts = Vec::new();
         let mut all_values: Vec<Value> = Vec::new();
         let mut param_idx = 1usize;
@@ -607,14 +636,18 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
             sql_parts.push(format!("ORDER BY {}", order_by_cols));
         }
 
-        // LIMIT 子句
-        if let Some(limit) = self.limit {
-            sql_parts.push(format!("LIMIT {}", limit));
+        // LIMIT 子句（使用绑定参数，避免不同分页参数产生多条预编译语句）
+        if let Some(limit) = limit {
+            sql_parts.push(format!("LIMIT ${}", param_idx));
+            all_values.push(Value::new(limit));
+            param_idx += 1;
         }
 
-        // OFFSET 子句
-        if let Some(offset) = self.offset {
-            sql_parts.push(format!("OFFSET {}", offset));
+        // OFFSET 子句（使用绑定参数，避免不同分页参数产生多条预编译语句）
+        if let Some(offset) = offset {
+            sql_parts.push(format!("OFFSET ${}", param_idx));
+            all_values.push(Value::new(offset));
+            param_idx += 1;
         }
 
         // Row-level locking clause (PostgreSQL places FOR ... after LIMIT/OFFSET)
@@ -634,16 +667,18 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     ///
     /// Returns [`crate::Error::InvalidQuery`] if an invalid combination is detected
     /// (for example, row-level locking combined with `DISTINCT`, `GROUP BY`, or the
-    /// nullable side of an outer join, or an invalid `OF` target table list).
+    /// nullable side of an outer join, an invalid `OF` target table list, or a
+    /// `LIMIT`/`OFFSET` exceeding PostgreSQL `BIGINT` range).
     ///
     /// [`Self::one`], [`Self::all`], and [`Self::optional`] call this method automatically.
     pub fn try_build(self) -> Result<SqlResult, crate::Error> {
         self.validate_row_lock()?;
+        let (limit, offset) = self.resolve_limit_offset_checked()?;
         let lock_sql = match &self.row_lock {
             Some(row_lock) => Some(row_lock.to_sql(T::TABLE_NAME)?),
             None => None,
         };
-        Ok(self.build_inner(lock_sql))
+        Ok(self.build_inner(lock_sql, limit, offset))
     }
 
     /// 构建完整的 SQL 查询
@@ -651,11 +686,13 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     /// 返回包含 SQL 字符串和参数值的 SqlResult。
     /// 如需在构建阶段校验行锁与 `DISTINCT` / `GROUP BY` / 外连接的组合限制，请使用 [`Self::try_build`]。
     pub fn build(self) -> SqlResult {
+        let limit = self.limit.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+        let offset = self.offset.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
         let lock_sql = self
             .row_lock
             .as_ref()
             .map(|row_lock| row_lock.to_sql_unchecked(T::TABLE_NAME));
-        self.build_inner(lock_sql)
+        self.build_inner(lock_sql, limit, offset)
     }
 
     /// 执行查询并返回单个结果
@@ -800,8 +837,17 @@ mod tests {
             .build();
         assert_eq!(
             result.sql,
-            "SELECT \"id\", \"name\", \"email\" FROM users LIMIT 10 OFFSET 20"
+            "SELECT \"id\", \"name\", \"email\" FROM users LIMIT $1 OFFSET $2"
         );
+        assert_eq!(result.values.len(), 2);
+
+        // Different LIMIT/OFFSET values must produce the exact same SQL text for statement caching
+        let page2 = SelectBuilder::<TestUser>::new()
+            .limit(10)
+            .offset(40)
+            .build();
+        assert_eq!(page2.sql, result.sql);
+        assert_eq!(page2.values.len(), 2);
     }
 
     #[test]
@@ -828,9 +874,9 @@ mod tests {
             .build();
         assert_eq!(
             result.sql,
-            "SELECT \"id\", \"name\", \"email\" FROM users WHERE \"id\" > $1 ORDER BY \"name\" DESC LIMIT 50 OFFSET 100"
+            "SELECT \"id\", \"name\", \"email\" FROM users WHERE \"id\" > $1 ORDER BY \"name\" DESC LIMIT $2 OFFSET $3"
         );
-        assert_eq!(result.values.len(), 1);
+        assert_eq!(result.values.len(), 3);
     }
 
     #[test]
@@ -867,9 +913,9 @@ mod tests {
             .build();
         assert_eq!(
             result.sql,
-            "SELECT \"id\", \"name\", \"email\" FROM users ORDER BY random() LIMIT 10"
+            "SELECT \"id\", \"name\", \"email\" FROM users ORDER BY random() LIMIT $1"
         );
-        assert!(result.values.is_empty());
+        assert_eq!(result.values.len(), 1);
     }
 
     #[test]
@@ -1144,8 +1190,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             result.sql,
-            "SELECT \"id\" FROM users WHERE \"id\" > $1 ORDER BY \"id\" ASC LIMIT 10 OFFSET 5 FOR UPDATE OF users SKIP LOCKED"
+            "SELECT \"id\" FROM users WHERE \"id\" > $1 ORDER BY \"id\" ASC LIMIT $2 OFFSET $3 FOR UPDATE OF users SKIP LOCKED"
         );
-        assert_eq!(result.values.len(), 1);
+        assert_eq!(result.values.len(), 3);
     }
 }

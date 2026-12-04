@@ -27,3 +27,6 @@ mod row_lock_savepoint;
 
 #[path = "integration/tls.rs"]
 mod tls;
+
+#[path = "integration/statement_cache.rs"]
+mod statement_cache;

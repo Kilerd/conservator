@@ -5,8 +5,10 @@
 use crate::{Error, Executor};
 use async_trait::async_trait;
 use deadpool_postgres::{Config, Pool, Runtime};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 use tokio_postgres::{NoTls, Row, Socket, types::FromSql, types::ToSql};
@@ -251,8 +253,6 @@ impl rustls::client::danger::ServerCertVerifier for CaOnlyServerCertVerifier {
 
 #[cfg(feature = "tls-rustls")]
 fn build_rustls_no_verify_connector() -> Result<tokio_postgres_rustls::MakeRustlsConnect, Error> {
-    use std::sync::Arc;
-
     let provider = default_rustls_provider();
     let verifier = Arc::new(NoCertificateVerification {
         provider: Arc::clone(&provider),
@@ -271,8 +271,6 @@ fn build_rustls_no_verify_connector() -> Result<tokio_postgres_rustls::MakeRustl
 fn build_rustls_verify_ca_connector(
     ssl_root_cert: Option<&Path>,
 ) -> Result<tokio_postgres_rustls::MakeRustlsConnect, Error> {
-    use std::sync::Arc;
-
     let root_store = load_root_cert_store(ssl_root_cert)?;
     let provider = default_rustls_provider();
     let webpki_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
@@ -393,6 +391,12 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
     })
 }
 
+/// Default per-connection maximum number of cached prepared statements.
+///
+/// When a connection's prepared statement cache exceeds this capacity, the least-recently-used
+/// statement is evicted from the cache and closed on the PostgreSQL server.
+pub const DEFAULT_STATEMENT_CACHE_CAPACITY: usize = 256;
+
 /// Quote a PostgreSQL identifier safely (`"` escaped as `""`).
 ///
 /// Rejects empty identifiers and identifiers containing NUL bytes (`\0`).
@@ -410,6 +414,151 @@ pub(crate) fn quote_pg_ident(ident: &str) -> Result<String, Error> {
     Ok(format!("\"{}\"", ident.replace('"', "\"\"")))
 }
 
+/// Returns `true` when PostgreSQL rejects execution of a cached prepared statement because
+/// underlying DDL changed its result row type (SQLSTATE `0A000`:
+/// `"cached plan must not change result type"`).
+fn is_cached_plan_changed_error(err: &tokio_postgres::Error) -> bool {
+    let Some(db_err) = err.as_db_error() else {
+        return false;
+    };
+    *db_err.code() == tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED
+        && db_err
+            .message()
+            .contains("cached plan must not change result type")
+}
+
+#[derive(Debug, Default)]
+struct LruKeySet {
+    tick: u64,
+    key_to_tick: HashMap<String, u64>,
+    tick_to_key: BTreeMap<u64, String>,
+}
+
+impl LruKeySet {
+    fn touch(&mut self, query: &str) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if let Some(old_tick) = self.key_to_tick.get_mut(query) {
+            self.tick_to_key.remove(old_tick);
+            *old_tick = tick;
+            self.tick_to_key.insert(tick, query.to_string());
+        } else {
+            self.key_to_tick.insert(query.to_string(), tick);
+            self.tick_to_key.insert(tick, query.to_string());
+        }
+    }
+
+    fn evict_to_capacity(&mut self, max_capacity: usize) -> Vec<String> {
+        let mut evicted = Vec::new();
+        while self.key_to_tick.len() > max_capacity {
+            if let Some((_, oldest_key)) = self.tick_to_key.pop_first() {
+                self.key_to_tick.remove(&oldest_key);
+                evicted.push(oldest_key);
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
+
+    fn remove(&mut self, query: &str) {
+        if let Some(old_tick) = self.key_to_tick.remove(query) {
+            self.tick_to_key.remove(&old_tick);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.key_to_tick.clear();
+        self.tick_to_key.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.key_to_tick.len()
+    }
+}
+
+struct PerConnectionLru {
+    cache: Weak<deadpool_postgres::StatementCache>,
+    keys: LruKeySet,
+}
+
+#[derive(Default)]
+struct StatementCacheLruRegistry {
+    entries: Mutex<HashMap<usize, PerConnectionLru>>,
+}
+
+impl StatementCacheLruRegistry {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn sync_if_cache_empty(&self, cache: &Arc<deadpool_postgres::StatementCache>) {
+        if cache.size() == 0 {
+            let id = Arc::as_ptr(cache) as usize;
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = entries.get_mut(&id) {
+                entry.keys.clear();
+            }
+        }
+    }
+
+    fn record_and_evict(
+        &self,
+        cache: &Arc<deadpool_postgres::StatementCache>,
+        query: &str,
+        max_capacity: usize,
+    ) {
+        let id = Arc::as_ptr(cache) as usize;
+        let evicted = {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !entries.contains_key(&id) {
+                entries.retain(|_, entry| entry.cache.strong_count() > 0);
+            }
+            let entry = entries.entry(id).or_insert_with(|| PerConnectionLru {
+                cache: Arc::downgrade(cache),
+                keys: LruKeySet::default(),
+            });
+            entry.keys.touch(query);
+            entry.keys.evict_to_capacity(max_capacity)
+        };
+
+        // Drop removed `Statement` handles outside the lock so `tokio-postgres` immediately
+        // queues protocol-level `Close + Sync` messages to free server-side statements.
+        for old_query in evicted {
+            drop(cache.remove(&old_query, &[]));
+        }
+    }
+
+    fn remove(&self, cache: &Arc<deadpool_postgres::StatementCache>, query: &str) {
+        let id = Arc::as_ptr(cache) as usize;
+        {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = entries.get_mut(&id) {
+                entry.keys.remove(query);
+            }
+        }
+        drop(cache.remove(query, &[]));
+    }
+
+    fn clear(&self) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.clear();
+    }
+}
+
 /// 连接池包装器
 ///
 /// 提供便捷的方法来创建和管理 PostgreSQL 连接池。
@@ -418,6 +567,9 @@ pub(crate) fn quote_pg_ident(ident: &str) -> Result<String, Error> {
 #[derive(Clone)]
 pub struct PooledConnection {
     pool: Pool,
+    statement_cache_enabled: bool,
+    statement_cache_capacity: usize,
+    statement_cache_lru: Arc<StatementCacheLruRegistry>,
 }
 
 impl fmt::Debug for PooledConnection {
@@ -428,6 +580,8 @@ impl fmt::Debug for PooledConnection {
             .field("available", &status.available)
             .field("waiting", &status.waiting)
             .field("max_size", &status.max_size)
+            .field("statement_cache_enabled", &self.statement_cache_enabled)
+            .field("statement_cache_capacity", &self.statement_cache_capacity)
             .finish()
     }
 }
@@ -573,7 +727,112 @@ impl PooledConnection {
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
         let pool = config.create_pool(Some(Runtime::Tokio1), tls)?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            statement_cache_enabled: true,
+            statement_cache_capacity: DEFAULT_STATEMENT_CACHE_CAPACITY,
+            statement_cache_lru: Arc::new(StatementCacheLruRegistry::new()),
+        })
+    }
+
+    /// Enable or disable per-connection prepared statement caching (`prepare_cached`).
+    ///
+    /// Statement caching is **enabled by default** (`true`) with a bounded per-connection
+    /// LRU cache (default capacity: [`DEFAULT_STATEMENT_CACHE_CAPACITY`], configurable via
+    /// [`Self::with_statement_cache_capacity`]). When a connection's cache exceeds its
+    /// capacity, the least-recently-used statement is evicted and closed on the PostgreSQL
+    /// server.
+    ///
+    /// **Effect of disabling (`false`):**
+    /// - Every parameterized query prepares a fresh statement, executes it, and immediately
+    ///   closes it on drop without storing it in the connection's `StatementCache`.
+    /// - Server-side prepared statements do not accumulate on the connection, and queries
+    ///   will never hit stale cached plans after DDL changes.
+    ///
+    /// **PgBouncer and transaction-mode poolers:**
+    /// - Disabling this cache does **not** make `conservator` compatible with PgBouncer
+    ///   `pool_mode = transaction` when `max_prepared_statements = 0`, because
+    ///   `tokio-postgres` still uses named server-side prepared statements for parameterized
+    ///   queries.
+    /// - For PgBouncer transaction pooling, use **PgBouncer ≥ 1.21 with
+    ///   `max_prepared_statements > 0`** (where statement caching can remain enabled), or
+    ///   use **session pooling (`pool_mode = session`)**.
+    ///
+    /// **Automatic recovery after DDL (`0A000`):**
+    /// - When caching is enabled and a query executed on [`Connection`] / [`PooledConnection`]
+    ///   fails with PostgreSQL SQLSTATE `0A000` (`cached plan must not change result type`),
+    ///   `conservator` automatically evicts that stale statement and retries the query once.
+    /// - Inside a [`Transaction`], `conservator` evicts the stale statement and returns the
+    ///   error without retrying (because PostgreSQL has already aborted the transaction).
+    ///
+    /// Note: Because [`PooledConnection`] implements [`Clone`], changing this setting affects
+    /// only this handle (and connections subsequently checked out from it), not other clones.
+    pub fn with_statement_cache(mut self, enabled: bool) -> Self {
+        self.statement_cache_enabled = enabled;
+        self
+    }
+
+    /// Set whether per-connection prepared statement caching is enabled for this handle.
+    ///
+    /// Does not affect other cloned [`PooledConnection`] handles. See
+    /// [`Self::with_statement_cache`] for details on caching behavior and PgBouncer
+    /// compatibility.
+    pub fn set_statement_cache(&mut self, enabled: bool) {
+        self.statement_cache_enabled = enabled;
+    }
+
+    /// Return whether per-connection prepared statement caching is enabled.
+    pub fn statement_cache_enabled(&self) -> bool {
+        self.statement_cache_enabled
+    }
+
+    /// Configure the per-connection LRU prepared statement cache capacity (builder style).
+    ///
+    /// Defaults to [`DEFAULT_STATEMENT_CACHE_CAPACITY`] (256). When a connection caches more
+    /// than `capacity` distinct SQL strings, the least-recently-used statement is evicted
+    /// and closed on the PostgreSQL server. Setting `capacity` to `0` disables caching.
+    ///
+    /// Note: Applies to this [`PooledConnection`] handle (and connections subsequently checked
+    /// out from it), not other clones.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use conservator::{DEFAULT_STATEMENT_CACHE_CAPACITY, PooledConnection};
+    ///
+    /// let pool = PooledConnection::from_url("postgres://u:p@localhost:5432/db")
+    ///     .unwrap()
+    ///     .with_statement_cache_capacity(128);
+    /// assert_eq!(pool.statement_cache_capacity(), 128);
+    /// assert_eq!(DEFAULT_STATEMENT_CACHE_CAPACITY, 256);
+    /// ```
+    pub fn with_statement_cache_capacity(mut self, capacity: usize) -> Self {
+        self.statement_cache_capacity = capacity;
+        self
+    }
+
+    /// Set the per-connection LRU prepared statement cache capacity for this handle.
+    ///
+    /// Setting `capacity` to `0` disables caching. Does not affect other cloned
+    /// [`PooledConnection`] handles.
+    pub fn set_statement_cache_capacity(&mut self, capacity: usize) {
+        self.statement_cache_capacity = capacity;
+    }
+
+    /// Return the configured per-connection LRU prepared statement cache capacity.
+    pub fn statement_cache_capacity(&self) -> usize {
+        self.statement_cache_capacity
+    }
+
+    /// Clear all cached prepared statements across every connection managed by the
+    /// underlying shared pool, queuing server-side `Close` for all evicted statements.
+    ///
+    /// Useful after running DDL / schema migrations on an existing pool. Because cloned
+    /// [`PooledConnection`] handles share the same underlying `deadpool_postgres::Pool`,
+    /// calling this clears cached statements across all clones and pooled connections.
+    pub fn clear_statement_cache(&self) {
+        self.pool.manager().statement_caches.clear();
+        self.statement_cache_lru.clear();
     }
 
     #[cfg(feature = "tls-rustls")]
@@ -669,7 +928,12 @@ impl PooledConnection {
     /// ```
     pub async fn get(&self) -> Result<Connection, Error> {
         let client = self.pool.get().await?;
-        Ok(Connection { client })
+        Ok(Connection {
+            client,
+            statement_cache_enabled: self.statement_cache_enabled,
+            statement_cache_capacity: self.statement_cache_capacity,
+            statement_cache_lru: Arc::clone(&self.statement_cache_lru),
+        })
     }
 }
 
@@ -685,7 +949,12 @@ impl AsRef<Pool> for PooledConnection {
 
 impl From<Pool> for PooledConnection {
     fn from(pool: Pool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            statement_cache_enabled: true,
+            statement_cache_capacity: DEFAULT_STATEMENT_CACHE_CAPACITY,
+            statement_cache_lru: Arc::new(StatementCacheLruRegistry::new()),
+        }
     }
 }
 
@@ -694,6 +963,9 @@ impl From<Pool> for PooledConnection {
 /// 封装了从连接池获取的客户端连接
 pub struct Connection {
     client: deadpool_postgres::Client,
+    statement_cache_enabled: bool,
+    statement_cache_capacity: usize,
+    statement_cache_lru: Arc<StatementCacheLruRegistry>,
 }
 
 impl fmt::Debug for Connection {
@@ -725,15 +997,84 @@ impl Connection {
     /// ```
     pub async fn begin(&mut self) -> Result<Transaction<'_>, Error> {
         let tx = self.client.transaction().await?;
-        Ok(Transaction { inner: tx })
+        Ok(Transaction {
+            inner: tx,
+            statement_cache_enabled: self.statement_cache_enabled,
+            statement_cache_capacity: self.statement_cache_capacity,
+            statement_cache_lru: Arc::clone(&self.statement_cache_lru),
+        })
+    }
+
+    /// Override whether prepared statement caching is enabled for this connection.
+    ///
+    /// Any [`Transaction`] subsequently created from this connection inherits this setting.
+    pub fn with_statement_cache(mut self, enabled: bool) -> Self {
+        self.statement_cache_enabled = enabled;
+        self
+    }
+
+    /// Set whether prepared statement caching is enabled for this connection.
+    pub fn set_statement_cache(&mut self, enabled: bool) {
+        self.statement_cache_enabled = enabled;
+    }
+
+    /// Return whether prepared statement caching is enabled for this connection.
+    pub fn statement_cache_enabled(&self) -> bool {
+        self.statement_cache_enabled
+    }
+
+    /// Override the per-connection LRU prepared statement cache capacity for this connection.
+    ///
+    /// Any [`Transaction`] subsequently created from this connection inherits this setting.
+    /// Setting `capacity` to `0` disables caching.
+    pub fn with_statement_cache_capacity(mut self, capacity: usize) -> Self {
+        self.statement_cache_capacity = capacity;
+        self
+    }
+
+    /// Set the per-connection LRU prepared statement cache capacity for this connection.
+    pub fn set_statement_cache_capacity(&mut self, capacity: usize) {
+        self.statement_cache_capacity = capacity;
+    }
+
+    /// Return the configured per-connection LRU prepared statement cache capacity.
+    pub fn statement_cache_capacity(&self) -> usize {
+        self.statement_cache_capacity
+    }
+
+    fn use_statement_cache(&self) -> bool {
+        self.statement_cache_enabled && self.statement_cache_capacity > 0
+    }
+
+    async fn prepare_cached_lru(&self, query: &str) -> Result<tokio_postgres::Statement, Error> {
+        self.statement_cache_lru
+            .sync_if_cache_empty(&self.client.statement_cache);
+        let stmt = self.client.prepare_cached(query).await?;
+        self.statement_cache_lru.record_and_evict(
+            &self.client.statement_cache,
+            query,
+            self.statement_cache_capacity,
+        );
+        Ok(stmt)
+    }
+
+    fn evict_cached_statement(&self, query: &str) {
+        self.statement_cache_lru
+            .remove(&self.client.statement_cache, query);
     }
 
     /// 获取底层 client 引用
+    ///
+    /// Note: Using the raw `deadpool_postgres::Client` directly as an [`Executor`] always
+    /// calls `prepare_cached` without toggle, LRU eviction, or automatic `0A000` retry.
     pub fn client(&self) -> &deadpool_postgres::Client {
         &self.client
     }
 
     /// 获取底层 client 可变引用
+    ///
+    /// Note: Using the raw `deadpool_postgres::Client` directly as an [`Executor`] always
+    /// calls `prepare_cached` without toggle, LRU eviction, or automatic `0A000` retry.
     pub fn client_mut(&mut self) -> &mut deadpool_postgres::Client {
         &mut self.client
     }
@@ -744,6 +1085,9 @@ impl Connection {
 /// 封装了 PostgreSQL 事务，带有明确的生命周期
 pub struct Transaction<'a> {
     inner: deadpool_postgres::Transaction<'a>,
+    statement_cache_enabled: bool,
+    statement_cache_capacity: usize,
+    statement_cache_lru: Arc<StatementCacheLruRegistry>,
 }
 
 impl fmt::Debug for Transaction<'_> {
@@ -753,6 +1097,37 @@ impl fmt::Debug for Transaction<'_> {
 }
 
 impl<'a> Transaction<'a> {
+    /// Return whether prepared statement caching is enabled for this transaction.
+    pub fn statement_cache_enabled(&self) -> bool {
+        self.statement_cache_enabled
+    }
+
+    /// Return the per-connection LRU prepared statement cache capacity inherited by this transaction.
+    pub fn statement_cache_capacity(&self) -> usize {
+        self.statement_cache_capacity
+    }
+
+    fn use_statement_cache(&self) -> bool {
+        self.statement_cache_enabled && self.statement_cache_capacity > 0
+    }
+
+    async fn prepare_cached_lru(&self, query: &str) -> Result<tokio_postgres::Statement, Error> {
+        self.statement_cache_lru
+            .sync_if_cache_empty(&self.inner.statement_cache);
+        let stmt = self.inner.prepare_cached(query).await?;
+        self.statement_cache_lru.record_and_evict(
+            &self.inner.statement_cache,
+            query,
+            self.statement_cache_capacity,
+        );
+        Ok(stmt)
+    }
+
+    fn evict_cached_statement(&self, query: &str) {
+        self.statement_cache_lru
+            .remove(&self.inner.statement_cache, query);
+    }
+
     /// 提交事务
     pub async fn commit(self) -> Result<(), Error> {
         self.inner.commit().await.map_err(Error::from)
@@ -788,7 +1163,12 @@ impl<'a> Transaction<'a> {
     /// in an aborted state.
     pub async fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
         let sp = self.inner.transaction().await?;
-        Ok(Transaction { inner: sp })
+        Ok(Transaction {
+            inner: sp,
+            statement_cache_enabled: self.statement_cache_enabled,
+            statement_cache_capacity: self.statement_cache_capacity,
+            statement_cache_lru: Arc::clone(&self.statement_cache_lru),
+        })
     }
 
     /// Begin a nested transaction backed by a named PostgreSQL `SAVEPOINT`.
@@ -831,10 +1211,19 @@ impl<'a> Transaction<'a> {
         let raw_name = name.into();
         let quoted = quote_pg_ident(&raw_name)?;
         let sp = self.inner.savepoint(quoted).await?;
-        Ok(Transaction { inner: sp })
+        Ok(Transaction {
+            inner: sp,
+            statement_cache_enabled: self.statement_cache_enabled,
+            statement_cache_capacity: self.statement_cache_capacity,
+            statement_cache_lru: Arc::clone(&self.statement_cache_lru),
+        })
     }
 
     /// 获取底层事务引用
+    ///
+    /// Note: Using the raw `deadpool_postgres::Transaction` directly as an [`Executor`]
+    /// always calls `prepare_cached` without toggle, LRU eviction, or automatic `0A000`
+    /// stale-statement eviction.
     pub fn inner(&self) -> &deadpool_postgres::Transaction<'a> {
         &self.inner
     }
@@ -842,8 +1231,9 @@ impl<'a> Transaction<'a> {
     /// Get a mutable reference to the underlying `deadpool_postgres::Transaction`.
     ///
     /// Note: calling `savepoint()` directly on the underlying `deadpool_postgres::Transaction`
-    /// bypasses `conservator`'s savepoint identifier quoting and validation. Prefer
-    /// [`Transaction::savepoint`] or [`Transaction::transaction`].
+    /// bypasses `conservator`'s savepoint identifier quoting and validation, and using it
+    /// directly as an [`Executor`] always caches statements without toggle or LRU eviction.
+    /// Prefer [`Transaction::savepoint`] or [`Transaction::transaction`].
     pub fn inner_mut(&mut self) -> &mut deadpool_postgres::Transaction<'a> {
         &mut self.inner
     }
@@ -856,30 +1246,75 @@ impl Executor for Connection {
         use std::ops::Deref;
         use tokio_postgres::GenericClient;
         let client: &tokio_postgres::Client = self.client.deref();
-        let stmt = client.prepare(query).await?;
-        GenericClient::execute(client, &stmt, params)
-            .await
-            .map_err(Error::from)
+        if self.use_statement_cache() {
+            let stmt = self.prepare_cached_lru(query).await?;
+            match GenericClient::execute(client, &stmt, params).await {
+                Ok(n) => Ok(n),
+                Err(err) if is_cached_plan_changed_error(&err) => {
+                    drop(stmt);
+                    self.evict_cached_statement(query);
+                    let fresh_stmt = self.prepare_cached_lru(query).await?;
+                    GenericClient::execute(client, &fresh_stmt, params)
+                        .await
+                        .map_err(Error::from)
+                }
+                Err(err) => Err(Error::from(err)),
+            }
+        } else {
+            GenericClient::execute(client, query, params)
+                .await
+                .map_err(Error::from)
+        }
     }
 
     async fn query_one(&self, query: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Row, Error> {
         use std::ops::Deref;
         use tokio_postgres::GenericClient;
         let client: &tokio_postgres::Client = self.client.deref();
-        let stmt = client.prepare(query).await?;
-        GenericClient::query_one(client, &stmt, params)
-            .await
-            .map_err(Error::from)
+        if self.use_statement_cache() {
+            let stmt = self.prepare_cached_lru(query).await?;
+            match GenericClient::query_one(client, &stmt, params).await {
+                Ok(row) => Ok(row),
+                Err(err) if is_cached_plan_changed_error(&err) => {
+                    drop(stmt);
+                    self.evict_cached_statement(query);
+                    let fresh_stmt = self.prepare_cached_lru(query).await?;
+                    GenericClient::query_one(client, &fresh_stmt, params)
+                        .await
+                        .map_err(Error::from)
+                }
+                Err(err) => Err(Error::from(err)),
+            }
+        } else {
+            GenericClient::query_one(client, query, params)
+                .await
+                .map_err(Error::from)
+        }
     }
 
     async fn query(&self, query: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>, Error> {
         use std::ops::Deref;
         use tokio_postgres::GenericClient;
         let client: &tokio_postgres::Client = self.client.deref();
-        let stmt = client.prepare(query).await?;
-        GenericClient::query(client, &stmt, params)
-            .await
-            .map_err(Error::from)
+        if self.use_statement_cache() {
+            let stmt = self.prepare_cached_lru(query).await?;
+            match GenericClient::query(client, &stmt, params).await {
+                Ok(rows) => Ok(rows),
+                Err(err) if is_cached_plan_changed_error(&err) => {
+                    drop(stmt);
+                    self.evict_cached_statement(query);
+                    let fresh_stmt = self.prepare_cached_lru(query).await?;
+                    GenericClient::query(client, &fresh_stmt, params)
+                        .await
+                        .map_err(Error::from)
+                }
+                Err(err) => Err(Error::from(err)),
+            }
+        } else {
+            GenericClient::query(client, query, params)
+                .await
+                .map_err(Error::from)
+        }
     }
 
     async fn query_scalar<T>(&self, query: &str, params: &[&(dyn ToSql + Sync)]) -> Result<T, Error>
@@ -898,8 +1333,21 @@ impl Executor for Connection {
         use std::ops::Deref;
         use tokio_postgres::GenericClient;
         let client: &tokio_postgres::Client = self.client.deref();
-        let stmt = client.prepare(query).await?;
-        let rows = GenericClient::query(client, &stmt, params).await?;
+        let rows = if self.use_statement_cache() {
+            let stmt = self.prepare_cached_lru(query).await?;
+            match GenericClient::query(client, &stmt, params).await {
+                Ok(rows) => rows,
+                Err(err) if is_cached_plan_changed_error(&err) => {
+                    drop(stmt);
+                    self.evict_cached_statement(query);
+                    let fresh_stmt = self.prepare_cached_lru(query).await?;
+                    GenericClient::query(client, &fresh_stmt, params).await?
+                }
+                Err(err) => return Err(Error::from(err)),
+            }
+        } else {
+            GenericClient::query(client, query, params).await?
+        };
         crate::executor::handle_query_opt(client, query, params, rows).await
     }
 }
@@ -911,30 +1359,66 @@ impl<'a> Executor for Transaction<'a> {
         use std::ops::Deref;
         use tokio_postgres::GenericClient;
         let tx: &tokio_postgres::Transaction<'_> = self.inner.deref();
-        let stmt = tx.prepare(query).await?;
-        GenericClient::execute(tx, &stmt, params)
-            .await
-            .map_err(Error::from)
+        if self.use_statement_cache() {
+            let stmt = self.prepare_cached_lru(query).await?;
+            match GenericClient::execute(tx, &stmt, params).await {
+                Ok(n) => Ok(n),
+                Err(err) if is_cached_plan_changed_error(&err) => {
+                    drop(stmt);
+                    self.evict_cached_statement(query);
+                    Err(Error::from(err))
+                }
+                Err(err) => Err(Error::from(err)),
+            }
+        } else {
+            GenericClient::execute(tx, query, params)
+                .await
+                .map_err(Error::from)
+        }
     }
 
     async fn query_one(&self, query: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Row, Error> {
         use std::ops::Deref;
         use tokio_postgres::GenericClient;
         let tx: &tokio_postgres::Transaction<'_> = self.inner.deref();
-        let stmt = tx.prepare(query).await?;
-        GenericClient::query_one(tx, &stmt, params)
-            .await
-            .map_err(Error::from)
+        if self.use_statement_cache() {
+            let stmt = self.prepare_cached_lru(query).await?;
+            match GenericClient::query_one(tx, &stmt, params).await {
+                Ok(row) => Ok(row),
+                Err(err) if is_cached_plan_changed_error(&err) => {
+                    drop(stmt);
+                    self.evict_cached_statement(query);
+                    Err(Error::from(err))
+                }
+                Err(err) => Err(Error::from(err)),
+            }
+        } else {
+            GenericClient::query_one(tx, query, params)
+                .await
+                .map_err(Error::from)
+        }
     }
 
     async fn query(&self, query: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>, Error> {
         use std::ops::Deref;
         use tokio_postgres::GenericClient;
         let tx: &tokio_postgres::Transaction<'_> = self.inner.deref();
-        let stmt = tx.prepare(query).await?;
-        GenericClient::query(tx, &stmt, params)
-            .await
-            .map_err(Error::from)
+        if self.use_statement_cache() {
+            let stmt = self.prepare_cached_lru(query).await?;
+            match GenericClient::query(tx, &stmt, params).await {
+                Ok(rows) => Ok(rows),
+                Err(err) if is_cached_plan_changed_error(&err) => {
+                    drop(stmt);
+                    self.evict_cached_statement(query);
+                    Err(Error::from(err))
+                }
+                Err(err) => Err(Error::from(err)),
+            }
+        } else {
+            GenericClient::query(tx, query, params)
+                .await
+                .map_err(Error::from)
+        }
     }
 
     async fn query_scalar<T>(&self, query: &str, params: &[&(dyn ToSql + Sync)]) -> Result<T, Error>
@@ -953,8 +1437,20 @@ impl<'a> Executor for Transaction<'a> {
         use std::ops::Deref;
         use tokio_postgres::GenericClient;
         let tx: &tokio_postgres::Transaction<'_> = self.inner.deref();
-        let stmt = tx.prepare(query).await?;
-        let rows = GenericClient::query(tx, &stmt, params).await?;
+        let rows = if self.use_statement_cache() {
+            let stmt = self.prepare_cached_lru(query).await?;
+            match GenericClient::query(tx, &stmt, params).await {
+                Ok(rows) => rows,
+                Err(err) if is_cached_plan_changed_error(&err) => {
+                    drop(stmt);
+                    self.evict_cached_statement(query);
+                    return Err(Error::from(err));
+                }
+                Err(err) => return Err(Error::from(err)),
+            }
+        } else {
+            GenericClient::query(tx, query, params).await?
+        };
         crate::executor::handle_query_opt(tx, query, params, rows).await
     }
 }
@@ -1235,5 +1731,56 @@ mod tests {
         cfg.dbname = Some("db".to_string());
         cfg.ssl_mode = Some(deadpool_postgres::SslMode::Require);
         assert!(PooledConnection::from_config(cfg).is_ok());
+    }
+
+    #[test]
+    fn test_statement_cache_defaults_and_toggles() {
+        let pool = PooledConnection::from_url("postgres://u:p@localhost:5432/db").unwrap();
+        assert!(pool.statement_cache_enabled());
+        assert_eq!(
+            pool.statement_cache_capacity(),
+            DEFAULT_STATEMENT_CACHE_CAPACITY
+        );
+
+        let mut pool = pool
+            .with_statement_cache(false)
+            .with_statement_cache_capacity(64);
+        assert!(!pool.statement_cache_enabled());
+        assert_eq!(pool.statement_cache_capacity(), 64);
+
+        pool.set_statement_cache(true);
+        pool.set_statement_cache_capacity(128);
+        assert!(pool.statement_cache_enabled());
+        assert_eq!(pool.statement_cache_capacity(), 128);
+    }
+
+    #[test]
+    fn test_lru_key_set_evicts_least_recently_used_and_respects_touch() {
+        let mut lru = LruKeySet::default();
+        lru.touch("q1");
+        lru.touch("q2");
+        lru.touch("q3");
+        assert_eq!(lru.evict_to_capacity(3), Vec::<String>::new());
+
+        // Touch q1 so q2 becomes the least-recently-used entry
+        lru.touch("q1");
+        lru.touch("q4");
+        assert_eq!(lru.evict_to_capacity(3), vec!["q2".to_string()]);
+        assert_eq!(lru.len(), 3);
+
+        // Shrinking capacity evicts remaining oldest entries in LRU order (q3, then q1)
+        assert_eq!(
+            lru.evict_to_capacity(1),
+            vec!["q3".to_string(), "q1".to_string()]
+        );
+        assert_eq!(lru.len(), 1);
+
+        // Explicit remove and clear
+        lru.remove("q4");
+        assert_eq!(lru.len(), 0);
+
+        lru.touch("q5");
+        lru.clear();
+        assert_eq!(lru.len(), 0);
     }
 }

@@ -78,6 +78,27 @@ Notes:
 - `connect_timeout=0` disables the connection timeout (matching `libpq`).
 - For client certificates (mTLS) or advanced `rustls` settings, pass a custom connector via `PooledConnection::from_url_with_tls(url, tls)` or `PooledConnection::from_config_with_tls(config, tls)`. When constructing a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider(...)` so applications with multiple crypto providers in their dependency graph do not panic.
 
+#### Prepared Statement Caching
+
+Pooled connections and transactions automatically reuse prepared statements via `deadpool-postgres`'s per-connection `StatementCache` (`prepare_cached`), avoiding repeated `Parse + Describe` round trips for identical queries.
+
+- **Bounded per-connection LRU (default: `256`)**: Each physical connection caches up to `DEFAULT_STATEMENT_CACHE_CAPACITY` (`256`) distinct SQL strings by default (configurable via `.with_statement_cache_capacity(n)` / `.set_statement_cache_capacity(n)`). When the limit is exceeded, the least-recently-used statement is evicted and closed on the PostgreSQL server (`Close + Sync`). `SelectBuilder` also binds `LIMIT` and `OFFSET` as parameters (`LIMIT $n OFFSET $m`) so paginated queries share a single cached statement; variable-length `IN (...)` lists and `insert_many` batches are bounded by the LRU cap.
+- **Automatic DDL `0A000` recovery**: Outside a transaction (`Connection` / `PooledConnection`), if a cached statement fails with PostgreSQL SQLSTATE `0A000` (`cached plan must not change result type`), `conservator` evicts the stale statement and retries the query once. Inside a `Transaction`, `conservator` evicts the stale statement and returns the error as-is because PostgreSQL has already aborted the transaction. You can also flush all cached statements across the pool at any time with `pool.clear_statement_cache()`.
+- **Disabling caching (`.with_statement_cache(false)` or capacity `0`)**: Every query prepares a fresh statement, executes it, and immediately closes it on drop. Server-side statements do not accumulate on the connection, and queries never encounter stale cached plans after DDL.
+- **PgBouncer & transaction-mode poolers**: Disabling this cache does **not** make `conservator` compatible with PgBouncer `pool_mode = transaction` when `max_prepared_statements = 0`, because `tokio-postgres` still uses named prepared statements for parameterized `&str` queries. For PgBouncer transaction pooling, use **PgBouncer ≥ 1.21 with `max_prepared_statements > 0`** (where statement caching can stay enabled) or switch to **session pooling (`pool_mode = session`)**.
+- **Raw `deadpool_postgres` types**: Using `deadpool_postgres::Client` or `deadpool_postgres::Transaction` directly as an `Executor` always caches statements via `prepare_cached` with no toggle, LRU eviction, or `0A000` retry. Use `conservator::PooledConnection`, `Connection`, and `Transaction` for cache controls.
+
+```rust
+use conservator::PooledConnection;
+
+// Tune per-connection LRU capacity (default: 256)
+let pool = PooledConnection::from_url("postgres://user:pass@localhost:5432/dbname")?
+    .with_statement_cache_capacity(512);
+
+// Or disable caching so every query prepares + executes + closes immediately
+let uncached_pool = PooledConnection::from_url("postgres://user:pass@localhost:5432/dbname")?
+    .with_statement_cache(false);
+```
 ### Define Domain Entity
 
 ```rust

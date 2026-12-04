@@ -375,7 +375,7 @@ match User::fetch_one_by_pk(&999, &pool).await {
 1. **Use Connection Pools**: Reuse connections for better performance
 2. **Batch Inserts**: Use `insert_many()` for multiple records
 3. **Custom Projections**: Use `Selectable` types to fetch only needed columns
-4. **Prepared Statements**: Automatically handled by tokio-postgres
+4. **Prepared Statement Caching**: Enabled by default via `prepare_cached` with a bounded per-connection LRU cap (`DEFAULT_STATEMENT_CACHE_CAPACITY = 256`, configurable via `with_statement_cache_capacity(n)`) that closes evicted statements on PostgreSQL. `SelectBuilder` binds `LIMIT`/`OFFSET` as parameters so paginated queries share one prepared statement. On DDL `0A000` (`cached plan must not change result type`), `Connection`/`PooledConnection` evicts the stale statement and retries once, while `Transaction` evicts and returns the error. Call `pool.clear_statement_cache()` to flush all cached statements (closing them on PostgreSQL), or `with_statement_cache(false)` to prepare+execute+close per query without accumulating statements or hitting stale DDL plans. Note: disabling caching does **not** support PgBouncer transaction pooling with `max_prepared_statements = 0`; use PgBouncer >= 1.21 with `max_prepared_statements > 0` or session pooling. Raw `deadpool_postgres::Client`/`Transaction` `Executor` impls always cache with no toggle.
 5. **Transactions**: Group related operations in transactions
 
 ## Common Issues & Solutions
