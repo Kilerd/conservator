@@ -154,8 +154,15 @@ Job::select()
 // .select_column(), .select_column_as(), .select_columns(),
 // <Entity>::COLUMNS.aliased("alias") and Field::aliased("alias") / Field::select_as("alias").
 // Note: When any JOIN or .alias() is present, SELECT/ON/WHERE/GROUP BY/ORDER BY/DISTINCT ON
-// are automatically table-qualified. For complex multi-table JOINs (aggregates, HAVING,
-// window functions, CTEs, or full SQL projection control), prefer #[sql] + #[derive(Selectable)].
+// are automatically table-qualified. An unaliased field resolves to the alias of the single
+// FROM/JOIN entry for its table (.alias(), join_as(), or inline "users u"); if that table appears
+// more than once (self-join), unaliased fields are rejected with Error::InvalidQuery, so use
+// .aliased(...) on every column of it. join/join_as table names must be &'static str; prefer
+// join_table::<J>(). eq_col never matches NULL = NULL (use Expression::raw with
+// IS NOT DISTINCT FROM). Expression::raw fragments are never auto-qualified: write "o"."col".
+// select_column*/select_columns do not check SQL types against the DTO (FromSql error at runtime).
+// For complex multi-table JOINs (aggregates, HAVING, window functions, CTEs, or full SQL
+// projection control), prefer #[sql] + #[derive(Selectable)].
 let o = Order::COLUMNS.aliased("o");
 let u = User::COLUMNS.aliased("u");
 let joined: Vec<OrderWithUser> = Order::select()

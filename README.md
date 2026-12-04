@@ -251,6 +251,19 @@ let tree = Category::select()
     .await?;
 ```
 
+How column references resolve once a query has a JOIN or an `.alias()`:
+
+- A field qualified with `.aliased("x")` always renders as `"x"."col"`.
+- An unaliased field of a table that appears **once** in `FROM`/`JOIN` uses that entry's alias (`.alias(...)`, `join_as(...)`, or an inline alias such as `.join("users u", ...)`), or the table name if the entry has no alias.
+- An unaliased field of a table that appears **more than once** (a self-join, or the same table joined twice) is ambiguous: `try_build()` and the execution methods return `Error::InvalidQuery`. Qualify every column of that table with `.aliased(...)`, giving the primary table an `.alias(...)` if needed. Inline aliases are rejected for such a table; use `join_as(...)`.
+
+Other things to keep in mind:
+
+- Prefer `join_table::<J>()` / `join_table_as::<J>()`. The string-taking `join` / `join_as` family only accepts a `&'static str` table name, because it is spliced into the SQL as written.
+- `eq_col` renders a plain `=`, and `NULL = NULL` is not true: two `Field<Option<T>>` keys that are both `NULL` never match (an `INNER JOIN` drops the row, a `LEFT JOIN` leaves the right side `NULL`). For a `NULL`-safe join, use `Expression::raw("\"a\".\"x\" IS NOT DISTINCT FROM \"b\".\"y\"", vec![])`.
+- `Expression::raw` fragments are emitted verbatim and never table-qualified. Write the relation yourself (`"o"."status" = {}`), or PostgreSQL reports `column reference "..." is ambiguous` when several joined tables share the column.
+- `select_column`, `select_column_as`, and `select_columns` check that every column `Returning` needs is present under a unique name, but not that its SQL type matches the DTO field; a mismatch only shows up as a `FromSql` error when rows are decoded.
+
 **When to use `#[sql]` instead:** `SelectBuilder` validates alias uniqueness and that every column name required by `Returning` is present in `.select_column*()`, but Rust cannot statically verify that each aliased column's SQL type matches the target `Selectable` DTO field type, nor express aggregate projections (`SUM`/`COUNT` columns), `HAVING`, window functions, or CTEs (`WITH`). For complex multi-table JOINs, use `#[sql]` paired with a `#[derive(Selectable)]` DTO.
 
 #### Custom Return Type with `Selectable`

@@ -62,9 +62,9 @@ impl SelectColumn {
     fn try_to_sql(
         &self,
         use_qualified: bool,
-        primary_alias: Option<(&str, &str)>,
+        scope: Option<&RelationScope>,
     ) -> Result<String, crate::Error> {
-        let col_sql = self.field.try_format_sql(use_qualified, primary_alias)?;
+        let col_sql = self.field.try_format_sql(use_qualified, scope)?;
         match &self.alias {
             Some(alias) => {
                 let quoted = crate::conn::quote_pg_ident(alias)?;
@@ -74,14 +74,13 @@ impl SelectColumn {
         }
     }
 
-    fn to_sql_unchecked(&self, use_qualified: bool, primary_alias: Option<(&str, &str)>) -> String {
-        self.try_to_sql(use_qualified, primary_alias)
-            .unwrap_or_else(|err| {
-                panic!(
-                    "invalid select column in SelectBuilder::build(): {err}; \
+    fn to_sql_unchecked(&self, use_qualified: bool, scope: Option<&RelationScope>) -> String {
+        self.try_to_sql(use_qualified, scope).unwrap_or_else(|err| {
+            panic!(
+                "invalid select column in SelectBuilder::build(): {err}; \
                      use try_build() to handle errors without panicking"
-                )
-            })
+            )
+        })
     }
 }
 
@@ -170,24 +169,13 @@ struct RowLock {
     of_tables: Option<Vec<String>>,
 }
 
-/// Extract the relation reference name (alias if present, otherwise unqualified table name)
-/// from a `FROM` / `JOIN` table expression, respecting double-quoted PostgreSQL identifiers
-/// that may contain whitespace, dots, or escaped `""` quotes (e.g. `"jobs"`, `"public.jobs"`,
-/// `"jobs j"`, `"public.jobs AS j"`, `"\"my table\""`, `"public.\"my.table\""`, or
-/// `"\"my schema\".\"my table\" AS \"my alias\""`).
-fn effective_relation_name(table_expr: &str) -> &str {
-    let trimmed = table_expr.trim();
-    if trimmed.is_empty() {
-        return trimmed;
-    }
-
-    // 1. Scan whitespace-separated tokens outside double quotes and keep the last token
-    //    (which is the alias when present, or the schema-qualified/unqualified table name).
-    let bytes = trimmed.as_bytes();
+/// Split a `FROM` / `JOIN` table expression into whitespace-separated tokens, keeping
+/// double-quoted identifiers (which may contain whitespace or escaped `""` quotes) intact.
+fn relation_tokens(table_expr: &str) -> Vec<&str> {
+    let bytes = table_expr.as_bytes();
     let len = bytes.len();
+    let mut tokens = Vec::new();
     let mut i = 0;
-    let mut last_token_start = 0;
-    let mut last_token_end = len;
 
     while i < len {
         while i < len && bytes[i].is_ascii_whitespace() {
@@ -215,14 +203,16 @@ fn effective_relation_name(table_expr: &str) -> &str {
                 i += 1;
             }
         }
-        last_token_start = tok_start;
-        last_token_end = i;
+        tokens.push(&table_expr[tok_start..i]);
     }
 
-    let last_token = &trimmed[last_token_start..last_token_end];
+    tokens
+}
 
-    // 2. Strip any schema prefix by finding the last `.` outside double quotes.
-    let tok_bytes = last_token.as_bytes();
+/// Strip any schema prefix from a relation token by finding the last `.` outside double
+/// quotes (`public.jobs` -> `jobs`, `public."my.table"` -> `"my.table"`).
+fn strip_schema(token: &str) -> &str {
+    let tok_bytes = token.as_bytes();
     let tok_len = tok_bytes.len();
     let mut j = 0;
     let mut after_last_dot = 0;
@@ -248,7 +238,35 @@ fn effective_relation_name(table_expr: &str) -> &str {
         }
     }
 
-    &last_token[after_last_dot..]
+    &token[after_last_dot..]
+}
+
+/// Extract the relation reference name (alias if present, otherwise unqualified table name)
+/// from a `FROM` / `JOIN` table expression, respecting double-quoted PostgreSQL identifiers
+/// that may contain whitespace, dots, or escaped `""` quotes (e.g. `"jobs"`, `"public.jobs"`,
+/// `"jobs j"`, `"public.jobs AS j"`, `"\"my table\""`, `"public.\"my.table\""`, or
+/// `"\"my schema\".\"my table\" AS \"my alias\""`).
+fn effective_relation_name(table_expr: &str) -> &str {
+    match relation_tokens(table_expr).last() {
+        Some(last_token) => strip_schema(last_token),
+        None => "",
+    }
+}
+
+/// Split a `JOIN` table expression into the table it reads and its inline alias, if any
+/// (`"projects p"` / `"public.projects AS p"` -> (`projects` / `public.projects`, `Some("p")`)).
+/// A leading `ONLY` keyword is skipped.
+fn split_inline_alias(table_expr: &str) -> (&str, Option<&str>) {
+    let mut tokens = relation_tokens(table_expr);
+    if tokens.len() > 1 && tokens[0].eq_ignore_ascii_case("only") {
+        tokens.remove(0);
+    }
+    match tokens.as_slice() {
+        [table, alias] => (*table, Some(*alias)),
+        [table, keyword, alias] if keyword.eq_ignore_ascii_case("as") => (*table, Some(*alias)),
+        [table] => (*table, None),
+        _ => (table_expr.trim(), None),
+    }
 }
 
 /// Normalize a PostgreSQL relation identifier from a `FROM` / `JOIN` clause for comparison:
@@ -259,6 +277,47 @@ fn normalize_relation_name(name: &str) -> String {
         trimmed[1..trimmed.len() - 1].replace("\"\"", "\"")
     } else {
         trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Comparison key for the table a column or `FROM` / `JOIN` entry reads: its unqualified,
+/// normalized table name (`public.Projects` -> `projects`).
+fn table_key(table: &str) -> String {
+    normalize_relation_name(strip_schema(table.trim()))
+}
+
+/// How unaliased column references resolve in a table-qualified `SELECT` (one with JOINs or
+/// a primary-table alias).
+///
+/// A table that appears once in `FROM` / `JOIN` under an alias resolves to that alias; a table
+/// that appears more than once is ambiguous, so its columns must name their relation with
+/// [`Field::aliased`]. Tables that appear once without an alias are not listed and render as
+/// `<table>."col"`.
+#[derive(Debug, Default)]
+pub(crate) struct RelationScope {
+    tables: Vec<(String, ScopedTable)>,
+}
+
+#[derive(Debug)]
+enum ScopedTable {
+    Aliased(String),
+    Ambiguous,
+}
+
+impl RelationScope {
+    /// Render an unaliased `field` as a qualified column reference.
+    pub(crate) fn qualify(&self, field: &FieldInfo) -> Result<String, crate::Error> {
+        let key = table_key(field.table);
+        match self.tables.iter().find(|(table, _)| *table == key) {
+            Some((_, ScopedTable::Aliased(alias))) => Ok(format!("{}.\"{}\"", alias, field.name)),
+            Some((_, ScopedTable::Ambiguous)) => Err(crate::Error::InvalidQuery(format!(
+                "column \"{}\" of table '{}' is ambiguous because the table appears more than \
+                 once in FROM/JOIN; reference it with .aliased(\"<alias>\") (give the primary \
+                 table an alias with .alias(...) first if needed)",
+                field.name, field.table
+            ))),
+            None => Ok(field.qualified_name()),
+        }
     }
 }
 
@@ -402,7 +461,9 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     /// Useful for self-joins and concise multi-table queries. When set, column references
     /// throughout `SELECT`, `ON`, `WHERE`, `GROUP BY`, `ORDER BY`, and `DISTINCT ON` are
     /// automatically table-qualified, and unaliased fields belonging to `T::TABLE_NAME`
-    /// resolve to `"<alias>"`. Default row locks (`for_update()`) also target `"<alias>"`.
+    /// resolve to `"<alias>"` unless the same table is joined again (see
+    /// [Column resolution](Self::join#column-resolution)). Default row locks (`for_update()`)
+    /// also target `"<alias>"`.
     ///
     /// Empty or NUL-containing aliases are rejected with [`crate::Error::InvalidQuery`] in
     /// [`Self::try_build`] / query execution.
@@ -431,6 +492,10 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     /// list.
     ///
     /// Shorthand for `.select_column(SelectColumn::with_alias(field, alias))`.
+    ///
+    /// Like [`Self::select_column`], this does not check that the column's SQL type matches the
+    /// `Returning` DTO field it feeds; a mismatch surfaces as a `FromSql` error when the row is
+    /// decoded at runtime.
     pub fn select_column_as<F: Into<FieldInfo>>(
         mut self,
         field: F,
@@ -442,6 +507,10 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     }
 
     /// Append multiple columns to the explicit `SELECT` projection list.
+    ///
+    /// Like [`Self::select_column`], this does not check that each column's SQL type matches
+    /// the `Returning` DTO field it feeds; a mismatch surfaces as a `FromSql` error when the row
+    /// is decoded at runtime.
     pub fn select_columns<I, C>(mut self, columns: I) -> Self
     where
         I: IntoIterator<Item = C>,
@@ -516,6 +585,11 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
 
     /// Add an `INNER JOIN <table> ON <on>` clause.
     ///
+    /// Prefer [`Self::join_table`] (`.join_table::<J>(on)`), which takes the table name from
+    /// the [`Domain`] type. `table` is spliced into the SQL verbatim, so it must be a
+    /// `&'static str` (a literal or constant), never a runtime string. It may carry an inline
+    /// alias (`"projects p"` / `"projects AS p"`); [`Self::join_as`] is the explicit form.
+    ///
     /// When any JOIN is present, `SelectBuilder` automatically qualifies columns in `SELECT`,
     /// `ON`, `WHERE`, `GROUP BY`, `ORDER BY`, and `DISTINCT ON` with their table name or alias
     /// to prevent PostgreSQL `column reference "..." is ambiguous` errors.
@@ -524,19 +598,36 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     /// with `&` / `|`:
     /// ```ignore
     /// Order::select()
-    ///     .join(
-    ///         "users",
+    ///     .join_table::<User>(
     ///         Order::COLUMNS.user_id.eq_col(User::COLUMNS.id)
     ///             & Order::COLUMNS.tenant_id.eq_col(User::COLUMNS.tenant_id),
     ///     )
     /// ```
     ///
+    /// # Column resolution
+    ///
+    /// A field qualified with [`Field::aliased`] always renders as `"<alias>"."col"`. An
+    /// unaliased field resolves by its table:
+    ///
+    /// - if the table appears once in `FROM` / `JOIN`, the field uses that entry's alias
+    ///   ([`Self::alias`], `join_as(...)`, or an inline alias such as `join("projects p", ...)`),
+    ///   or the table name when the entry has no alias;
+    /// - if the table appears more than once (a self-join, or the same table joined twice),
+    ///   the reference is ambiguous and [`Self::try_build`] returns
+    ///   [`crate::Error::InvalidQuery`]: qualify every column of that table with
+    ///   [`Field::aliased`], giving the primary table an alias with [`Self::alias`] if needed.
+    ///   Inline aliases are rejected for such a table; use `join_as(...)` instead.
+    ///
+    /// [`Expression::raw`] fragments are emitted verbatim and are never qualified: write the
+    /// relation into the fragment yourself (for example `"o"."status"`), or PostgreSQL reports
+    /// `column reference "..." is ambiguous` when several joined tables share the column name.
+    ///
     /// For complex multi-table JOINs (aggregates, window functions, CTEs, `HAVING`, or
     /// arbitrary expressions), use [`crate::sql`] (`#[sql]`) instead.
-    pub fn join(mut self, table: &str, on: Expression) -> Self {
+    pub fn join(mut self, table: &'static str, on: Expression) -> Self {
         self.joins.push(JoinClause {
             join_type: JoinType::Inner,
-            table: table.to_string(),
+            table,
             alias: None,
             on,
         });
@@ -545,13 +636,20 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
 
     /// Add an `INNER JOIN <table> AS "<alias>" ON <on>` clause.
     ///
-    /// Pair with [`Field::aliased`] or `<Entity>::COLUMNS.aliased("<alias>")` to reference
-    /// columns from the aliased relation in `ON`, `WHERE`, `SELECT`, `ORDER BY`, `GROUP BY`,
-    /// and `DISTINCT ON`.
-    pub fn join_as(mut self, table: &str, alias: impl Into<String>, on: Expression) -> Self {
+    /// Prefer [`Self::join_table_as`] (`.join_table_as::<J>(alias, on)`). `table` must be a
+    /// `&'static str` naming the table without an alias; see [`Self::join`] for how columns
+    /// resolve. Pair with [`Field::aliased`] or `<Entity>::COLUMNS.aliased("<alias>")` to
+    /// reference columns from the aliased relation in `ON`, `WHERE`, `SELECT`, `ORDER BY`,
+    /// `GROUP BY`, and `DISTINCT ON`.
+    pub fn join_as(
+        mut self,
+        table: &'static str,
+        alias: impl Into<String>,
+        on: Expression,
+    ) -> Self {
         self.joins.push(JoinClause {
             join_type: JoinType::Inner,
-            table: table.to_string(),
+            table,
             alias: Some(alias.into()),
             on,
         });
@@ -570,11 +668,12 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
 
     /// Add a `LEFT JOIN <table> ON <on>` clause.
     ///
-    /// See [`Self::join`] for automatic column qualification and when to prefer `#[sql]`.
-    pub fn left_join(mut self, table: &str, on: Expression) -> Self {
+    /// Prefer [`Self::left_join_table`]. `table` must be a `&'static str`; see [`Self::join`]
+    /// for inline aliases, column resolution, and when to prefer `#[sql]`.
+    pub fn left_join(mut self, table: &'static str, on: Expression) -> Self {
         self.joins.push(JoinClause {
             join_type: JoinType::Left,
-            table: table.to_string(),
+            table,
             alias: None,
             on,
         });
@@ -582,10 +681,18 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     }
 
     /// Add a `LEFT JOIN <table> AS "<alias>" ON <on>` clause.
-    pub fn left_join_as(mut self, table: &str, alias: impl Into<String>, on: Expression) -> Self {
+    ///
+    /// Prefer [`Self::left_join_table_as`]. `table` must be a `&'static str` naming the table
+    /// without an alias; see [`Self::join`] for column resolution.
+    pub fn left_join_as(
+        mut self,
+        table: &'static str,
+        alias: impl Into<String>,
+        on: Expression,
+    ) -> Self {
         self.joins.push(JoinClause {
             join_type: JoinType::Left,
-            table: table.to_string(),
+            table,
             alias: Some(alias.into()),
             on,
         });
@@ -604,11 +711,12 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
 
     /// Add a `RIGHT JOIN <table> ON <on>` clause.
     ///
-    /// See [`Self::join`] for automatic column qualification and when to prefer `#[sql]`.
-    pub fn right_join(mut self, table: &str, on: Expression) -> Self {
+    /// Prefer [`Self::right_join_table`]. `table` must be a `&'static str`; see [`Self::join`]
+    /// for inline aliases, column resolution, and when to prefer `#[sql]`.
+    pub fn right_join(mut self, table: &'static str, on: Expression) -> Self {
         self.joins.push(JoinClause {
             join_type: JoinType::Right,
-            table: table.to_string(),
+            table,
             alias: None,
             on,
         });
@@ -616,10 +724,18 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     }
 
     /// Add a `RIGHT JOIN <table> AS "<alias>" ON <on>` clause.
-    pub fn right_join_as(mut self, table: &str, alias: impl Into<String>, on: Expression) -> Self {
+    ///
+    /// Prefer [`Self::right_join_table_as`]. `table` must be a `&'static str` naming the table
+    /// without an alias; see [`Self::join`] for column resolution.
+    pub fn right_join_as(
+        mut self,
+        table: &'static str,
+        alias: impl Into<String>,
+        on: Expression,
+    ) -> Self {
         self.joins.push(JoinClause {
             join_type: JoinType::Right,
-            table: table.to_string(),
+            table,
             alias: Some(alias.into()),
             on,
         });
@@ -837,10 +953,65 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
                 crate::conn::quote_pg_ident(alias)?;
                 Ok(alias.clone())
             }
-            None => Ok(normalize_relation_name(effective_relation_name(
-                &join.table,
-            ))),
+            None => Ok(normalize_relation_name(effective_relation_name(join.table))),
         }
+    }
+
+    /// Resolve which relation each table's unaliased columns refer to (see
+    /// [Column resolution](Self::join#column-resolution)).
+    fn relation_scope(
+        &self,
+        quoted_primary_alias: Option<&str>,
+    ) -> Result<RelationScope, crate::Error> {
+        // (table key, alias the entry is known by, JOIN table expression with an inline alias)
+        let mut entries: Vec<(String, Option<String>, Option<&'static str>)> =
+            Vec::with_capacity(self.joins.len() + 1);
+        entries.push((
+            table_key(T::TABLE_NAME),
+            quoted_primary_alias.map(str::to_string),
+            None,
+        ));
+        for join in &self.joins {
+            let (table, inline_alias) = split_inline_alias(join.table);
+            let alias = match (&join.alias, inline_alias) {
+                (Some(_), Some(_)) => {
+                    return Err(crate::Error::InvalidQuery(format!(
+                        "JOIN table '{}' already contains an alias; pass the bare table name \
+                         to join_as(...) / left_join_as(...) / right_join_as(...)",
+                        join.table
+                    )));
+                }
+                (Some(alias), None) => Some(crate::conn::quote_pg_ident(alias)?),
+                (None, Some(inline_alias)) => Some(inline_alias.to_string()),
+                (None, None) => None,
+            };
+            entries.push((table_key(table), alias, inline_alias.map(|_| join.table)));
+        }
+
+        let mut scope = RelationScope::default();
+        for (key, alias, _) in &entries {
+            if scope.tables.iter().any(|(table, _)| table == key) {
+                continue;
+            }
+            let mut occurrences = entries.iter().filter(|(other, _, _)| other == key);
+            if occurrences.clone().count() > 1 {
+                if let Some(table_expr) = occurrences.find_map(|(_, _, inline)| *inline) {
+                    return Err(crate::Error::InvalidQuery(format!(
+                        "inline alias in JOIN table '{}' is not allowed because table '{}' \
+                         appears more than once in FROM/JOIN; use join_as(...) / \
+                         left_join_as(...) / right_join_as(...) instead",
+                        table_expr, key
+                    )));
+                }
+                scope.tables.push((key.clone(), ScopedTable::Ambiguous));
+            } else if let Some(alias) = alias {
+                scope
+                    .tables
+                    .push((key.clone(), ScopedTable::Aliased(alias.clone())));
+            }
+        }
+
+        Ok(scope)
     }
 
     fn validate_joins_and_aliases(&self) -> Result<(), crate::Error> {
@@ -1014,12 +1185,12 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
         select_columns: &[SelectColumn],
         use_qualified: bool,
         quoted_primary_alias: Option<&str>,
+        scope: Option<&RelationScope>,
     ) -> Result<String, crate::Error> {
-        let primary_alias_ctx = quoted_primary_alias.map(|a| (T::TABLE_NAME, a));
         if !select_columns.is_empty() {
             let mut cols = Vec::with_capacity(select_columns.len());
             for col in select_columns {
-                cols.push(col.try_to_sql(use_qualified, primary_alias_ctx)?);
+                cols.push(col.try_to_sql(use_qualified, scope)?);
             }
             return Ok(cols.join(", "));
         }
@@ -1043,12 +1214,12 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
         select_columns: &[SelectColumn],
         use_qualified: bool,
         quoted_primary_alias: Option<&str>,
+        scope: Option<&RelationScope>,
     ) -> String {
-        let primary_alias_ctx = quoted_primary_alias.map(|a| (T::TABLE_NAME, a));
         if !select_columns.is_empty() {
             return select_columns
                 .iter()
-                .map(|col| col.to_sql_unchecked(use_qualified, primary_alias_ctx))
+                .map(|col| col.to_sql_unchecked(use_qualified, scope))
                 .collect::<Vec<_>>()
                 .join(", ");
         }
@@ -1071,6 +1242,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     fn try_build_inner(
         self,
         quoted_primary_alias: Option<String>,
+        relation_scope: &RelationScope,
         lock_sql: Option<String>,
         limit: Option<i64>,
         offset: Option<i64>,
@@ -1079,12 +1251,13 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
         let mut all_values: Vec<Value> = Vec::new();
         let mut param_idx = 1usize;
         let use_qualified = !self.joins.is_empty() || quoted_primary_alias.is_some();
-        let primary_alias_ctx = quoted_primary_alias.as_deref().map(|a| (T::TABLE_NAME, a));
+        let scope = Some(relation_scope);
 
         let columns = Self::format_select_columns_checked(
             &self.select_columns,
             use_qualified,
             quoted_primary_alias.as_deref(),
+            scope,
         )?;
 
         let distinct_clause = match &self.distinct {
@@ -1093,7 +1266,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
             DistinctMode::On(fields) => {
                 let mut field_names = Vec::with_capacity(fields.len());
                 for f in fields {
-                    field_names.push(f.try_format_sql(use_qualified, primary_alias_ctx)?);
+                    field_names.push(f.try_format_sql(use_qualified, scope)?);
                 }
                 format!("DISTINCT ON ({}) ", field_names.join(", "))
             }
@@ -1107,12 +1280,12 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
 
         // JOIN 子句（ON 总是启用带表前缀的列引用）
         for join in self.joins {
-            let (on_sql, on_values, next_idx) =
-                join.on
-                    .try_build_internal_with_context(param_idx, true, primary_alias_ctx)?;
+            let (on_sql, on_values, next_idx) = join
+                .on
+                .try_build_internal_with_context(param_idx, true, scope)?;
             let target_table = match &join.alias {
                 Some(alias) => format!("{} AS {}", join.table, crate::conn::quote_pg_ident(alias)?),
-                None => join.table,
+                None => join.table.to_string(),
             };
             sql_parts.push(format!(
                 "{} {} ON {}",
@@ -1127,7 +1300,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
         // WHERE 子句
         if let Some(expr) = self.filter_expr {
             let (where_sql, where_values, next_idx) =
-                expr.try_build_internal_with_context(param_idx, use_qualified, primary_alias_ctx)?;
+                expr.try_build_internal_with_context(param_idx, use_qualified, scope)?;
             sql_parts.push(format!("WHERE {}", where_sql));
             all_values.extend(where_values);
             param_idx = next_idx;
@@ -1137,7 +1310,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
         if !self.group_by.is_empty() {
             let mut group_by_cols = Vec::with_capacity(self.group_by.len());
             for f in &self.group_by {
-                group_by_cols.push(f.try_format_sql(use_qualified, primary_alias_ctx)?);
+                group_by_cols.push(f.try_format_sql(use_qualified, scope)?);
             }
             sql_parts.push(format!("GROUP BY {}", group_by_cols.join(", ")));
         }
@@ -1146,8 +1319,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
         if !self.order_by.is_empty() {
             let mut order_by_cols = Vec::with_capacity(self.order_by.len());
             for expr in &self.order_by {
-                order_by_cols
-                    .push(expr.try_to_sql_with_qualifier(use_qualified, primary_alias_ctx)?);
+                order_by_cols.push(expr.try_to_sql_with_qualifier(use_qualified, scope)?);
             }
             sql_parts.push(format!("ORDER BY {}", order_by_cols.join(", ")));
         }
@@ -1182,6 +1354,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     fn build_inner(
         self,
         quoted_primary_alias: Option<String>,
+        relation_scope: &RelationScope,
         lock_sql: Option<String>,
         limit: Option<i64>,
         offset: Option<i64>,
@@ -1190,12 +1363,13 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
         let mut all_values: Vec<Value> = Vec::new();
         let mut param_idx = 1usize;
         let use_qualified = !self.joins.is_empty() || quoted_primary_alias.is_some();
-        let primary_alias_ctx = quoted_primary_alias.as_deref().map(|a| (T::TABLE_NAME, a));
+        let scope = Some(relation_scope);
 
         let columns = Self::format_select_columns_unchecked(
             &self.select_columns,
             use_qualified,
             quoted_primary_alias.as_deref(),
+            scope,
         );
 
         let distinct_clause = match &self.distinct {
@@ -1204,7 +1378,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
             DistinctMode::On(fields) => {
                 let field_names = fields
                     .iter()
-                    .map(|f| f.format_sql_unchecked(use_qualified, primary_alias_ctx))
+                    .map(|f| f.format_sql_unchecked(use_qualified, scope))
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("DISTINCT ON ({}) ", field_names)
@@ -1220,8 +1394,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
         // JOIN 子句（ON 总是启用带表前缀的列引用）
         for join in self.joins {
             let (on_sql, on_values, next_idx) =
-                join.on
-                    .build_internal_with_context(param_idx, true, primary_alias_ctx);
+                join.on.build_internal_with_context(param_idx, true, scope);
             let target_table = match &join.alias {
                 Some(alias) => {
                     let quoted = crate::conn::quote_pg_ident(alias).unwrap_or_else(|err| {
@@ -1232,7 +1405,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
                     });
                     format!("{} AS {}", join.table, quoted)
                 }
-                None => join.table,
+                None => join.table.to_string(),
             };
             sql_parts.push(format!(
                 "{} {} ON {}",
@@ -1247,7 +1420,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
         // WHERE 子句
         if let Some(expr) = self.filter_expr {
             let (where_sql, where_values, next_idx) =
-                expr.build_internal_with_context(param_idx, use_qualified, primary_alias_ctx);
+                expr.build_internal_with_context(param_idx, use_qualified, scope);
             sql_parts.push(format!("WHERE {}", where_sql));
             all_values.extend(where_values);
             param_idx = next_idx;
@@ -1258,7 +1431,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
             let group_by_cols = self
                 .group_by
                 .iter()
-                .map(|f| f.format_sql_unchecked(use_qualified, primary_alias_ctx))
+                .map(|f| f.format_sql_unchecked(use_qualified, scope))
                 .collect::<Vec<_>>()
                 .join(", ");
             sql_parts.push(format!("GROUP BY {}", group_by_cols));
@@ -1269,7 +1442,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
             let order_by_cols = self
                 .order_by
                 .iter()
-                .map(|expr| expr.to_sql_with_qualifier(use_qualified, primary_alias_ctx))
+                .map(|expr| expr.to_sql_with_qualifier(use_qualified, scope))
                 .collect::<Vec<_>>()
                 .join(", ");
             sql_parts.push(format!("ORDER BY {}", order_by_cols));
@@ -1310,7 +1483,8 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
             None => None,
         };
         let use_qualified = !self.joins.is_empty() || quoted_primary_alias.is_some();
-        let primary_alias_ctx = quoted_primary_alias.as_deref().map(|a| (T::TABLE_NAME, a));
+        let relation_scope = self.relation_scope(quoted_primary_alias.as_deref())?;
+        let scope = Some(&relation_scope);
 
         let mut all_values: Vec<Value> = Vec::new();
         let mut param_idx = 1usize;
@@ -1319,12 +1493,12 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
 
         let mut clause_parts = Vec::new();
         for join in self.joins {
-            let (on_sql, on_values, next_idx) =
-                join.on
-                    .try_build_internal_with_context(param_idx, true, primary_alias_ctx)?;
+            let (on_sql, on_values, next_idx) = join
+                .on
+                .try_build_internal_with_context(param_idx, true, scope)?;
             let target_table = match &join.alias {
                 Some(alias) => format!("{} AS {}", join.table, crate::conn::quote_pg_ident(alias)?),
-                None => join.table,
+                None => join.table.to_string(),
             };
             clause_parts.push(format!(
                 "{} {} ON {}",
@@ -1338,7 +1512,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
 
         if let Some(expr) = self.filter_expr {
             let (where_sql, where_values, next_idx) =
-                expr.try_build_internal_with_context(param_idx, use_qualified, primary_alias_ctx)?;
+                expr.try_build_internal_with_context(param_idx, use_qualified, scope)?;
             clause_parts.push(format!("WHERE {}", where_sql));
             all_values.extend(where_values);
             param_idx = next_idx;
@@ -1347,7 +1521,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
         if !self.group_by.is_empty() {
             let mut group_by_cols = Vec::with_capacity(self.group_by.len());
             for f in &self.group_by {
-                group_by_cols.push(f.try_format_sql(use_qualified, primary_alias_ctx)?);
+                group_by_cols.push(f.try_format_sql(use_qualified, scope)?);
             }
             clause_parts.push(format!("GROUP BY {}", group_by_cols.join(", ")));
         }
@@ -1366,6 +1540,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
                 &self.select_columns,
                 use_qualified,
                 quoted_primary_alias.as_deref(),
+                scope,
             )?;
             let distinct_clause = match &self.distinct {
                 DistinctMode::None => String::new(),
@@ -1373,7 +1548,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
                 DistinctMode::On(fields) => {
                     let mut field_names = Vec::with_capacity(fields.len());
                     for f in fields {
-                        field_names.push(f.try_format_sql(use_qualified, primary_alias_ctx)?);
+                        field_names.push(f.try_format_sql(use_qualified, scope)?);
                     }
                     format!("DISTINCT ON ({}) ", field_names.join(", "))
                 }
@@ -1399,19 +1574,20 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
             None => None,
         };
         let use_qualified = !self.joins.is_empty() || quoted_primary_alias.is_some();
-        let primary_alias_ctx = quoted_primary_alias.as_deref().map(|a| (T::TABLE_NAME, a));
+        let relation_scope = self.relation_scope(quoted_primary_alias.as_deref())?;
+        let scope = Some(&relation_scope);
 
         let mut all_values: Vec<Value> = Vec::new();
         let mut param_idx = 1usize;
         let mut clause_parts = Vec::new();
 
         for join in self.joins {
-            let (on_sql, on_values, next_idx) =
-                join.on
-                    .try_build_internal_with_context(param_idx, true, primary_alias_ctx)?;
+            let (on_sql, on_values, next_idx) = join
+                .on
+                .try_build_internal_with_context(param_idx, true, scope)?;
             let target_table = match &join.alias {
                 Some(alias) => format!("{} AS {}", join.table, crate::conn::quote_pg_ident(alias)?),
-                None => join.table,
+                None => join.table.to_string(),
             };
             clause_parts.push(format!(
                 "{} {} ON {}",
@@ -1425,7 +1601,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
 
         if let Some(expr) = self.filter_expr {
             let (where_sql, where_values, next_idx) =
-                expr.try_build_internal_with_context(param_idx, use_qualified, primary_alias_ctx)?;
+                expr.try_build_internal_with_context(param_idx, use_qualified, scope)?;
             clause_parts.push(format!("WHERE {}", where_sql));
             all_values.extend(where_values);
             param_idx = next_idx;
@@ -1434,7 +1610,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
         if !self.group_by.is_empty() {
             let mut group_by_cols = Vec::with_capacity(self.group_by.len());
             for f in &self.group_by {
-                group_by_cols.push(f.try_format_sql(use_qualified, primary_alias_ctx)?);
+                group_by_cols.push(f.try_format_sql(use_qualified, scope)?);
             }
             clause_parts.push(format!("GROUP BY {}", group_by_cols.join(", ")));
         }
@@ -1459,9 +1635,11 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     /// Returns [`crate::Error::InvalidQuery`] if an invalid combination is detected
     /// (for example, row-level locking combined with `DISTINCT`, `GROUP BY`, or the
     /// nullable side of an outer join, an invalid `OF` target table list, duplicate or
-    /// invalid table/column aliases, an explicit `SELECT` projection missing a column
-    /// required by `Returning`, an invalid [`Expression::raw`] placeholder count, or a
-    /// `LIMIT`/`OFFSET` exceeding PostgreSQL `BIGINT` range).
+    /// invalid table/column aliases, an unaliased column whose table appears more than once in
+    /// `FROM` / `JOIN` (see [Column resolution](Self::join#column-resolution)), an explicit
+    /// `SELECT` projection missing a column required by `Returning`, an invalid
+    /// [`Expression::raw`] placeholder count, or a `LIMIT`/`OFFSET` exceeding PostgreSQL
+    /// `BIGINT` range).
     ///
     /// [`Self::one`], [`Self::all`], and [`Self::optional`] call this method automatically.
     pub fn try_build(self) -> Result<SqlResult, crate::Error> {
@@ -1480,7 +1658,14 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
             Some(row_lock) => Some(row_lock.to_sql(default_of_target)?),
             None => None,
         };
-        self.try_build_inner(quoted_primary_alias, lock_sql, limit, offset)
+        let relation_scope = self.relation_scope(quoted_primary_alias.as_deref())?;
+        self.try_build_inner(
+            quoted_primary_alias,
+            &relation_scope,
+            lock_sql,
+            limit,
+            offset,
+        )
     }
 
     /// 构建完整的 SQL 查询
@@ -1498,8 +1683,9 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     ///
     /// Panics if any [`Expression::raw`] filter/join predicate, column comparison operator, or
     /// table/column alias is invalid (for example empty or NUL-containing alias, placeholder
-    /// mismatch, comments, or unbalanced parentheses). Use [`Self::try_build`] to receive
-    /// [`crate::Error::InvalidQuery`] instead of panicking.
+    /// mismatch, comments, or unbalanced parentheses), or if an unaliased column is ambiguous
+    /// (see [Column resolution](Self::join#column-resolution)). Use [`Self::try_build`] to
+    /// receive [`crate::Error::InvalidQuery`] instead of panicking.
     pub fn build(self) -> SqlResult {
         let quoted_primary_alias = self.table_alias.as_deref().map(|alias| {
             crate::conn::quote_pg_ident(alias).unwrap_or_else(|err| {
@@ -1518,7 +1704,21 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
             .row_lock
             .as_ref()
             .map(|row_lock| row_lock.to_sql_unchecked(default_of_target));
-        self.build_inner(quoted_primary_alias, lock_sql, limit, offset)
+        let relation_scope = self
+            .relation_scope(quoted_primary_alias.as_deref())
+            .unwrap_or_else(|err| {
+                panic!(
+                    "invalid JOIN in SelectBuilder::build(): {err}; \
+                     use try_build() to handle errors without panicking"
+                )
+            });
+        self.build_inner(
+            quoted_primary_alias,
+            &relation_scope,
+            lock_sql,
+            limit,
+            offset,
+        )
     }
 
     /// 执行查询并返回单个结果
@@ -2298,12 +2498,11 @@ mod tests {
                 "parent",
                 parent_id.aliased("u").eq_col(id.aliased("parent")),
             )
-            // Unaliased primary-table field resolves automatically to "u"
-            .select_column_as(id, "user_id")
+            .select_column_as(id.aliased("u"), "user_id")
             .select_column(name.aliased("u").select_as("user_name"))
             .select_column_as(name.aliased("parent"), "parent_name")
-            .filter(name.eq("Alice".to_string()))
-            .order_by(id.asc())
+            .filter(name.aliased("u").eq("Alice".to_string()))
+            .order_by(id.aliased("u").asc())
             .returning::<JoinedRow>()
             .try_build()
             .unwrap();
@@ -2317,6 +2516,206 @@ mod tests {
              ORDER BY \"u\".\"id\" ASC"
         );
         assert_eq!(sql.values.len(), 1);
+    }
+
+    #[test]
+    fn test_split_inline_alias_and_table_key() {
+        assert_eq!(split_inline_alias("projects"), ("projects", None));
+        assert_eq!(split_inline_alias("projects p"), ("projects", Some("p")));
+        assert_eq!(split_inline_alias("projects AS p"), ("projects", Some("p")));
+        assert_eq!(
+            split_inline_alias("public.projects as \"P\""),
+            ("public.projects", Some("\"P\""))
+        );
+        assert_eq!(split_inline_alias("ONLY projects"), ("projects", None));
+        assert_eq!(split_inline_alias("\"my table\""), ("\"my table\"", None));
+
+        assert_eq!(table_key("projects"), "projects");
+        assert_eq!(table_key("public.Projects"), "projects");
+        assert_eq!(table_key("\"My Table\""), "My Table");
+    }
+
+    #[test]
+    fn test_select_inline_join_alias_resolves_unaliased_fields() {
+        let project_id: Field<i32> = Field::new("project_id", "projects", true);
+        let project_name: Field<String> = Field::new("name", "projects", false);
+        let user_id: Field<i32> = Field::new("id", "users", true);
+
+        let sql = SelectBuilder::<TestUser>::new()
+            .join("projects p", project_id.eq_col(user_id))
+            .filter(project_name.eq("alpha".to_string()))
+            .order_by(project_id.asc())
+            .try_build()
+            .unwrap();
+        assert_eq!(
+            sql.sql,
+            "SELECT users.\"id\", users.\"name\", users.\"email\" FROM users \
+             INNER JOIN projects p ON p.\"project_id\" = users.\"id\" \
+             WHERE p.\"name\" = $1 ORDER BY p.\"project_id\" ASC"
+        );
+
+        // `AS` form and an explicit `.aliased(...)` on the same relation
+        let sql = SelectBuilder::<TestUser>::new()
+            .left_join(
+                "public.projects AS p",
+                project_id.aliased("p").eq_col(user_id),
+            )
+            .filter(project_name.eq("beta".to_string()))
+            .try_build()
+            .unwrap();
+        assert_eq!(
+            sql.sql,
+            "SELECT users.\"id\", users.\"name\", users.\"email\" FROM users \
+             LEFT JOIN public.projects AS p ON \"p\".\"project_id\" = users.\"id\" \
+             WHERE p.\"name\" = $1"
+        );
+
+        // `join_as` aliases resolve the same way, as does count()/exists()
+        let count = SelectBuilder::<TestUser>::new()
+            .alias("u")
+            .join_as("projects", "p", project_id.eq_col(user_id))
+            .filter(project_name.eq("alpha".to_string()))
+            .try_build_count()
+            .unwrap();
+        assert_eq!(
+            count.sql,
+            "SELECT COUNT(*) FROM users AS \"u\" INNER JOIN projects AS \"p\" \
+             ON \"p\".\"project_id\" = \"u\".\"id\" WHERE \"p\".\"name\" = $1"
+        );
+
+        // Unchecked build() resolves the inline alias too
+        let built = SelectBuilder::<TestUser>::new()
+            .join("projects p", project_id.eq_col(user_id))
+            .build();
+        assert!(
+            built
+                .sql
+                .ends_with("INNER JOIN projects p ON p.\"project_id\" = users.\"id\"")
+        );
+    }
+
+    #[test]
+    fn test_select_inline_alias_rejected_when_table_repeats() {
+        let project_id: Field<i32> = Field::new("project_id", "projects", true);
+        let parent_id: Field<Option<i32>> = Field::new("parent_id", "projects", false);
+        let user_id: Field<i32> = Field::new("id", "users", true);
+
+        let assert_join_as_hint = |result: Result<SqlResult, crate::Error>| match result {
+            Err(crate::Error::InvalidQuery(msg)) => {
+                assert!(msg.contains("join_as"), "unexpected message: {msg}")
+            }
+            other => panic!("expected InvalidQuery, got {other:?}"),
+        };
+
+        // Same table joined twice, one with an inline alias
+        assert_join_as_hint(
+            SelectBuilder::<TestUser>::new()
+                .join("projects p", project_id.eq_col(user_id))
+                .left_join_as(
+                    "projects",
+                    "parent",
+                    parent_id.aliased("p").eq_col(project_id.aliased("parent")),
+                )
+                .try_build(),
+        );
+
+        // Inline alias on the primary table joined again
+        assert_join_as_hint(
+            SelectBuilder::<TestUser>::new()
+                .join("users other", user_id.eq_col(user_id.aliased("other")))
+                .try_build(),
+        );
+        assert_join_as_hint(
+            SelectBuilder::<TestUser>::new()
+                .join("users other", user_id.eq_col(user_id.aliased("other")))
+                .try_build_count(),
+        );
+
+        // join_as with an alias already inside the table string
+        assert_join_as_hint(
+            SelectBuilder::<TestUser>::new()
+                .join_as("projects p", "q", project_id.aliased("q").eq_col(user_id))
+                .try_build(),
+        );
+    }
+
+    #[test]
+    fn test_select_self_join_requires_explicit_aliases() {
+        let id: Field<i32> = Field::new("id", "users", true);
+        let name: Field<String> = Field::new("name", "users", false);
+        let email: Field<String> = Field::new("email", "users", false);
+        let parent_id: Field<Option<i32>> = Field::new("parent_id", "users", false);
+
+        let self_join = || {
+            SelectBuilder::<TestUser>::new().alias("u").left_join_as(
+                "users",
+                "parent",
+                parent_id.aliased("u").eq_col(id.aliased("parent")),
+            )
+        };
+        let assert_ambiguous = |result: Result<SqlResult, crate::Error>| match result {
+            Err(crate::Error::InvalidQuery(msg)) => {
+                assert!(msg.contains("ambiguous"), "unexpected message: {msg}")
+            }
+            other => panic!("expected InvalidQuery, got {other:?}"),
+        };
+
+        // A user table field without `.aliased(...)` could mean "u" or "parent"
+        assert_ambiguous(self_join().filter(name.eq("Alice".to_string())).try_build());
+        assert_ambiguous(self_join().order_by(id.asc()).try_build());
+        assert_ambiguous(
+            self_join()
+                .select_column(id.aliased("u"))
+                .select_column(name)
+                .select_column(email.aliased("u"))
+                .try_build(),
+        );
+        assert_ambiguous(self_join().group_by(id).try_build());
+        assert_ambiguous(self_join().distinct_on(id).try_build());
+        assert_ambiguous(self_join().filter(id.gt(0)).try_build_count());
+        assert_ambiguous(self_join().filter(id.gt(0)).try_build_exists());
+        assert_ambiguous(
+            SelectBuilder::<TestUser>::new()
+                .alias("u")
+                .left_join_as("users", "parent", parent_id.eq_col(id.aliased("parent")))
+                .try_build(),
+        );
+
+        // Also when the primary table has no alias of its own
+        assert_ambiguous(
+            SelectBuilder::<TestUser>::new()
+                .left_join_as("users", "parent", parent_id.eq_col(id.aliased("parent")))
+                .try_build(),
+        );
+
+        // Default projection and default row lock still target the primary table
+        let locked = self_join()
+            .filter(name.aliased("parent").eq("Root".to_string()))
+            .for_update()
+            .try_build()
+            .unwrap();
+        assert!(locked.sql.ends_with("FOR UPDATE OF \"u\""));
+        let ok = self_join()
+            .filter(name.aliased("parent").eq("Root".to_string()))
+            .try_build()
+            .unwrap();
+        assert_eq!(
+            ok.sql,
+            "SELECT \"u\".\"id\", \"u\".\"name\", \"u\".\"email\" FROM users AS \"u\" \
+             LEFT JOIN users AS \"parent\" ON \"u\".\"parent_id\" = \"parent\".\"id\" \
+             WHERE \"parent\".\"name\" = $1"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "ambiguous")]
+    fn test_select_build_panics_on_ambiguous_self_join_column() {
+        let id: Field<i32> = Field::new("id", "users", true);
+        let parent_id: Field<Option<i32>> = Field::new("parent_id", "users", false);
+        let _ = SelectBuilder::<TestUser>::new()
+            .alias("u")
+            .left_join_as("users", "parent", parent_id.eq_col(id.aliased("parent")))
+            .build();
     }
 
     #[test]

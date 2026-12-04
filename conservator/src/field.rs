@@ -16,6 +16,9 @@ use crate::value::{IntoValue, Value};
 /// - `Field<Option<T>>` with `Field<Option<T>>`
 ///
 /// while rejecting unrelated column types (e.g. `Field<i32>` vs `Field<String>`) at compile time.
+///
+/// The comparison uses plain SQL operators, so `NULL` never equals anything: when either side is
+/// `NULL` the predicate is not true (see [`Field::eq_col`]).
 pub trait CompatibleField<Other> {
     /// Extract the [`FieldInfo`] of the right-hand field.
     fn other_field_info(other: Other) -> FieldInfo;
@@ -158,6 +161,17 @@ impl<T> Field<T> {
     /// ```ignore
     /// let on = Order::COLUMNS.user_id.eq_col(User::COLUMNS.id)
     ///     & Order::COLUMNS.tenant_id.eq_col(User::COLUMNS.tenant_id);
+    /// ```
+    ///
+    /// # `NULL` semantics
+    ///
+    /// This renders SQL `=`, and `NULL = <anything>` is `NULL`, not true. Comparing two
+    /// `Field<Option<T>>` columns therefore never matches rows where both keys are `NULL`: an
+    /// `INNER JOIN` drops them and a `LEFT JOIN` leaves the right-hand side `NULL`. For a
+    /// `NULL`-safe comparison, write the predicate with [`Expression::raw`](crate::Expression::raw)
+    /// and qualify the columns yourself:
+    /// ```ignore
+    /// Expression::raw("\"a\".\"parent_id\" IS NOT DISTINCT FROM \"b\".\"parent_id\"", vec![])
     /// ```
     pub fn eq_col<R>(&self, other: R) -> Expression
     where

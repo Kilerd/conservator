@@ -5,6 +5,7 @@ mod update;
 
 pub use delete::DeleteBuilder;
 pub use insert::{ConflictTarget, InsertBuilder, InsertManyBuilder};
+pub(crate) use select::RelationScope;
 pub use select::{RowLockStrength, RowLockWait, SelectBuilder, SelectColumn};
 pub use update::UpdateBuilder;
 
@@ -90,12 +91,12 @@ impl OrderByExpr {
     pub(crate) fn try_to_sql_with_qualifier(
         &self,
         use_qualified: bool,
-        primary_alias: Option<(&str, &str)>,
+        scope: Option<&RelationScope>,
     ) -> Result<String, Error> {
         match self {
             OrderByExpr::Field(of) => Ok(format!(
                 "{} {}",
-                of.field.try_format_sql(use_qualified, primary_alias)?,
+                of.field.try_format_sql(use_qualified, scope)?,
                 of.order.to_sql()
             )),
             OrderByExpr::Function(func) => Ok(func.clone()),
@@ -105,12 +106,12 @@ impl OrderByExpr {
     pub(crate) fn to_sql_with_qualifier(
         &self,
         use_qualified: bool,
-        primary_alias: Option<(&str, &str)>,
+        scope: Option<&RelationScope>,
     ) -> String {
         match self {
             OrderByExpr::Field(of) => format!(
                 "{} {}",
-                of.field.format_sql_unchecked(use_qualified, primary_alias),
+                of.field.format_sql_unchecked(use_qualified, scope),
                 of.order.to_sql()
             ),
             OrderByExpr::Function(func) => func.clone(),
@@ -225,7 +226,7 @@ impl JoinType {
 #[derive(Debug)]
 pub struct JoinClause {
     join_type: JoinType,
-    table: String,
+    table: &'static str,
     alias: Option<String>,
     on: Expression,
 }

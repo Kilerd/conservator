@@ -551,3 +551,75 @@ async fn test_join_with_tuple_cursor_group_by_and_aliased_row_lock() {
 
     tx.commit().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_inline_join_alias_resolves_unaliased_fields() {
+    let pool = setup_test_db().await;
+    let (alice, _bob, carol) = seed_users_and_orders(&pool).await;
+
+    // `join("users u", ...)` with no `.aliased("u")`: `users` appears once in FROM/JOIN, so its
+    // columns resolve to the inline alias `u` in ON, WHERE, ORDER BY, and the projection.
+    let paid_orders = Order::select()
+        .join(
+            "users u",
+            Order::COLUMNS.user_id.eq_col(User::COLUMNS.id)
+                & Order::COLUMNS.tenant_id.eq_col(User::COLUMNS.tenant_id),
+        )
+        .filter(Order::COLUMNS.status.eq("paid".to_string()) & User::COLUMNS.tenant_id.eq(2))
+        .order_by(User::COLUMNS.name.asc())
+        .all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(paid_orders.len(), 1);
+    assert_eq!(paid_orders[0].user_id, carol.id);
+    assert_eq!(paid_orders[0].total, 300);
+
+    // `AS` form on a LEFT JOIN, plus count() / exists()
+    let left_joined = || {
+        User::select().left_join(
+            "orders AS o",
+            Order::COLUMNS.user_id.eq_col(User::COLUMNS.id)
+                & Order::COLUMNS.tenant_id.eq_col(User::COLUMNS.tenant_id),
+        )
+    };
+    let alice_orders = left_joined()
+        .filter(User::COLUMNS.id.eq(alice.id))
+        .count(&pool)
+        .await
+        .unwrap();
+    assert_eq!(alice_orders, 2);
+    assert!(
+        left_joined()
+            .filter(Order::COLUMNS.total.eq(300))
+            .exists(&pool)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn test_self_join_unaliased_field_is_rejected_before_query() {
+    let pool = setup_test_db().await;
+
+    let c = Category::COLUMNS.aliased("c");
+    let p = Category::COLUMNS.aliased("p");
+
+    // `categories` appears twice, so a field without `.aliased(...)` could mean `c` or `p`.
+    let err = Category::select()
+        .alias("c")
+        .left_join_table_as::<Category>("p", c.parent_id.eq_col(p.id))
+        .filter(Category::COLUMNS.tenant_id.eq(1))
+        .all(&pool)
+        .await
+        .unwrap_err();
+    assert!(matches!(&err, Error::InvalidQuery(msg) if msg.contains("ambiguous")));
+
+    // An inline alias cannot disambiguate a repeated table either.
+    let err = Category::select()
+        .alias("c")
+        .left_join("categories p", c.parent_id.eq_col(p.id))
+        .count(&pool)
+        .await
+        .unwrap_err();
+    assert!(matches!(&err, Error::InvalidQuery(msg) if msg.contains("join_as")));
+}
