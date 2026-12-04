@@ -28,6 +28,66 @@ pub enum DistinctMode {
     On(Vec<FieldInfo>),
 }
 
+/// Row-level lock strength for PostgreSQL `SELECT ... FOR ...` clauses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowLockStrength {
+    /// `FOR UPDATE`: strongest row lock; blocks concurrent updates, deletes, and all `FOR ...` locks.
+    Update,
+    /// `FOR NO KEY UPDATE`: blocks concurrent updates/deletes and `FOR UPDATE`/`FOR NO KEY UPDATE`/`FOR SHARE`,
+    /// while allowing concurrent `FOR KEY SHARE`.
+    NoKeyUpdate,
+    /// `FOR SHARE`: shared lock; allows concurrent `FOR SHARE` and `FOR KEY SHARE`, blocks updates and deletes.
+    Share,
+    /// `FOR KEY SHARE`: weakest row lock; allows concurrent `FOR NO KEY UPDATE` and `FOR KEY SHARE`,
+    /// blocks deletes and updates to key columns.
+    KeyShare,
+}
+
+impl RowLockStrength {
+    fn to_sql(self) -> &'static str {
+        match self {
+            RowLockStrength::Update => "FOR UPDATE",
+            RowLockStrength::NoKeyUpdate => "FOR NO KEY UPDATE",
+            RowLockStrength::Share => "FOR SHARE",
+            RowLockStrength::KeyShare => "FOR KEY SHARE",
+        }
+    }
+}
+
+/// Wait behavior when a row selected for locking is already locked by another transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RowLockWait {
+    /// Block until the conflicting lock is released (PostgreSQL default).
+    #[default]
+    Wait,
+    /// Fail immediately with PostgreSQL `LOCK_NOT_AVAILABLE` (`55P03`) if a row cannot be locked (`NOWAIT`).
+    NoWait,
+    /// Skip any rows currently locked by another transaction (`SKIP LOCKED`).
+    SkipLocked,
+}
+
+impl RowLockWait {
+    fn to_sql_suffix(self) -> &'static str {
+        match self {
+            RowLockWait::Wait => "",
+            RowLockWait::NoWait => " NOWAIT",
+            RowLockWait::SkipLocked => " SKIP LOCKED",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowLock {
+    strength: RowLockStrength,
+    wait: RowLockWait,
+}
+
+impl RowLock {
+    fn to_sql(self) -> String {
+        format!("{}{}", self.strength.to_sql(), self.wait.to_sql_suffix())
+    }
+}
+
 #[derive(Debug)]
 pub struct SelectBuilder<CoreDomain: Domain, Returning: Selectable = CoreDomain> {
     filter_expr: Option<Expression>,
@@ -37,6 +97,7 @@ pub struct SelectBuilder<CoreDomain: Domain, Returning: Selectable = CoreDomain>
     group_by: Vec<FieldInfo>,
     joins: Vec<JoinClause>,
     distinct: DistinctMode,
+    row_lock: Option<RowLock>,
     _phantom: PhantomData<CoreDomain>,
     _returning_phantom: PhantomData<Returning>,
 }
@@ -58,6 +119,7 @@ impl<T: Domain> SelectBuilder<T, T> {
             group_by: Vec::new(),
             joins: Vec::new(),
             distinct: DistinctMode::None,
+            row_lock: None,
             _phantom: PhantomData,
             _returning_phantom: PhantomData,
         }
@@ -74,6 +136,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
             group_by: self.group_by,
             joins: self.joins,
             distinct: self.distinct,
+            row_lock: self.row_lock,
             _phantom: self._phantom,
             _returning_phantom: PhantomData,
         }
@@ -237,6 +300,46 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
         self
     }
 
+    /// Add a PostgreSQL row-level locking clause (`FOR UPDATE`, `FOR NO KEY UPDATE`,
+    /// `FOR SHARE`, or `FOR KEY SHARE`) with an explicit wait policy (`Wait`, `NoWait`,
+    /// or `SkipLocked`).
+    ///
+    /// Should be executed inside a transaction so locks remain held until commit or rollback.
+    pub fn lock(mut self, strength: RowLockStrength, wait: RowLockWait) -> Self {
+        self.row_lock = Some(RowLock { strength, wait });
+        self
+    }
+
+    /// Add `FOR UPDATE` row-level lock (waits on conflicting locks).
+    pub fn for_update(self) -> Self {
+        self.lock(RowLockStrength::Update, RowLockWait::Wait)
+    }
+
+    /// Add `FOR UPDATE SKIP LOCKED` row-level lock (ideal for job/task queues).
+    pub fn for_update_skip_locked(self) -> Self {
+        self.lock(RowLockStrength::Update, RowLockWait::SkipLocked)
+    }
+
+    /// Add `FOR UPDATE NOWAIT` row-level lock (fails immediately if rows are locked).
+    pub fn for_update_nowait(self) -> Self {
+        self.lock(RowLockStrength::Update, RowLockWait::NoWait)
+    }
+
+    /// Add `FOR NO KEY UPDATE` row-level lock.
+    pub fn for_no_key_update(self) -> Self {
+        self.lock(RowLockStrength::NoKeyUpdate, RowLockWait::Wait)
+    }
+
+    /// Add `FOR SHARE` row-level lock.
+    pub fn for_share(self) -> Self {
+        self.lock(RowLockStrength::Share, RowLockWait::Wait)
+    }
+
+    /// Add `FOR KEY SHARE` row-level lock.
+    pub fn for_key_share(self) -> Self {
+        self.lock(RowLockStrength::KeyShare, RowLockWait::Wait)
+    }
+
     /// 构建完整的 SQL 查询
     ///
     /// 返回包含 SQL 字符串和参数值的 SqlResult
@@ -323,6 +426,11 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
         // OFFSET 子句
         if let Some(offset) = self.offset {
             sql_parts.push(format!("OFFSET {}", offset));
+        }
+
+        // Row-level locking clause (PostgreSQL places FOR ... after LIMIT/OFFSET)
+        if let Some(row_lock) = self.row_lock {
+            sql_parts.push(row_lock.to_sql());
         }
 
         let _ = param_idx; // 消除未使用警告
@@ -587,5 +695,97 @@ mod tests {
             "SELECT DISTINCT ON (\"name\", \"id\") \"id\", \"name\", \"email\" FROM users ORDER BY \"name\" ASC, \"id\" ASC"
         );
         assert!(result.values.is_empty());
+    }
+
+    #[test]
+    fn test_select_with_row_lock_strengths_and_wait_policies() {
+        let base = "SELECT \"id\", \"name\", \"email\" FROM users";
+
+        assert_eq!(
+            SelectBuilder::<TestUser>::new().for_update().build().sql,
+            format!("{} FOR UPDATE", base)
+        );
+        assert_eq!(
+            SelectBuilder::<TestUser>::new()
+                .for_update_skip_locked()
+                .build()
+                .sql,
+            format!("{} FOR UPDATE SKIP LOCKED", base)
+        );
+        assert_eq!(
+            SelectBuilder::<TestUser>::new()
+                .for_update_nowait()
+                .build()
+                .sql,
+            format!("{} FOR UPDATE NOWAIT", base)
+        );
+        assert_eq!(
+            SelectBuilder::<TestUser>::new()
+                .for_no_key_update()
+                .build()
+                .sql,
+            format!("{} FOR NO KEY UPDATE", base)
+        );
+        assert_eq!(
+            SelectBuilder::<TestUser>::new().for_share().build().sql,
+            format!("{} FOR SHARE", base)
+        );
+        assert_eq!(
+            SelectBuilder::<TestUser>::new().for_key_share().build().sql,
+            format!("{} FOR KEY SHARE", base)
+        );
+        assert_eq!(
+            SelectBuilder::<TestUser>::new()
+                .lock(RowLockStrength::NoKeyUpdate, RowLockWait::SkipLocked)
+                .build()
+                .sql,
+            format!("{} FOR NO KEY UPDATE SKIP LOCKED", base)
+        );
+        assert_eq!(
+            SelectBuilder::<TestUser>::new()
+                .lock(RowLockStrength::Share, RowLockWait::NoWait)
+                .build()
+                .sql,
+            format!("{} FOR SHARE NOWAIT", base)
+        );
+        assert_eq!(
+            SelectBuilder::<TestUser>::new()
+                .lock(RowLockStrength::KeyShare, RowLockWait::SkipLocked)
+                .build()
+                .sql,
+            format!("{} FOR KEY SHARE SKIP LOCKED", base)
+        );
+    }
+
+    #[test]
+    fn test_select_row_lock_clause_order_and_returning_preservation() {
+        struct UserIdOnly {
+            #[allow(dead_code)]
+            id: i32,
+        }
+
+        impl Selectable for UserIdOnly {
+            const COLUMN_NAMES: &'static [&'static str] = &["id"];
+            fn from_row(row: &crate::Row) -> Result<Self, crate::Error> {
+                Ok(Self {
+                    id: row.try_get("id")?,
+                })
+            }
+        }
+
+        let expr = Expression::comparison(id_field(), Operator::Gt, Value::new(5));
+        let result = SelectBuilder::<TestUser>::new()
+            .filter(expr)
+            .order_by(id_field())
+            .limit(10)
+            .offset(5)
+            .for_update_skip_locked()
+            .returning::<UserIdOnly>()
+            .build();
+        assert_eq!(
+            result.sql,
+            "SELECT \"id\" FROM users WHERE \"id\" > $1 ORDER BY \"id\" ASC LIMIT 10 OFFSET 5 FOR UPDATE SKIP LOCKED"
+        );
+        assert_eq!(result.values.len(), 1);
     }
 }

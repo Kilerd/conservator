@@ -91,6 +91,18 @@ User::select()
     .offset(20)
     .all(&pool)
     .await?;
+
+// Row-level locking (inside a transaction):
+// .for_update(), .for_no_key_update(), .for_share(), .for_key_share(),
+// .for_update_skip_locked(), .for_update_nowait(),
+// .lock(RowLockStrength::NoKeyUpdate, RowLockWait::SkipLocked)
+Job::select()
+    .filter(Job::COLUMNS.status.eq("pending".to_string()))
+    .order_by(Job::COLUMNS.id)
+    .limit(1)
+    .for_update_skip_locked()
+    .optional(&tx)
+    .await?;
 ```
 
 ### 4. Expression Operators
@@ -125,18 +137,24 @@ let ids = User::insert_many(vec![
 .await?;
 ```
 
-### 7. Transactions
+### 7. Transactions & Savepoints
 ```rust
 let mut conn = pool.get().await?;
-let tx = conn.begin().await?;
+let mut tx = conn.begin().await?;
 
 // All operations use &tx instead of &pool
 let user_id = CreateUser { ... }.insert::<User>().returning_pk(&tx).await?;
-User::update()
-    .set(User::COLUMNS.verified, true)
-    .filter(User::COLUMNS.id.eq(user_id))
-    .execute(&tx)
-    .await?;
+
+// Nested transaction via PostgreSQL SAVEPOINT (named or auto-named)
+{
+    let sp = tx.savepoint("audit_step").await?; // or tx.transaction().await?
+    User::update()
+        .set(User::COLUMNS.verified, true)
+        .filter(User::COLUMNS.id.eq(user_id))
+        .execute(&sp)
+        .await?;
+    sp.commit().await?; // or sp.rollback().await? (auto-rolls back on drop)
+}
 
 tx.commit().await?;
 ```

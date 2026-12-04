@@ -21,3 +21,6 @@ mod vector_types_simple;
 
 #[path = "integration/text_enum.rs"]
 mod text_enum;
+
+#[path = "integration/row_lock_savepoint.rs"]
+mod row_lock_savepoint;

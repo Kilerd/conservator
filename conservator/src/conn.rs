@@ -212,9 +212,37 @@ impl<'a> Transaction<'a> {
             .map_err(Error::from)
     }
 
+    /// Begin a nested transaction backed by an auto-named PostgreSQL `SAVEPOINT`.
+    ///
+    /// Committing the returned [`Transaction`] releases the savepoint; calling
+    /// [`rollback`](Self::rollback) or dropping it without committing rolls back only
+    /// the nested transaction while keeping the outer transaction active.
+    pub async fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
+        let sp = self.inner.transaction().await?;
+        Ok(Transaction { inner: sp })
+    }
+
+    /// Begin a nested transaction backed by a named PostgreSQL `SAVEPOINT`.
+    ///
+    /// Committing the returned [`Transaction`] executes `RELEASE SAVEPOINT <name>`;
+    /// rolling it back (or dropping it without committing) executes
+    /// `ROLLBACK TO SAVEPOINT <name>`, keeping the outer transaction healthy.
+    pub async fn savepoint<I>(&mut self, name: I) -> Result<Transaction<'_>, Error>
+    where
+        I: Into<String>,
+    {
+        let sp = self.inner.savepoint(name).await?;
+        Ok(Transaction { inner: sp })
+    }
+
     /// 获取底层事务引用
     pub fn inner(&self) -> &deadpool_postgres::Transaction<'a> {
         &self.inner
+    }
+
+    /// Get a mutable reference to the underlying `deadpool_postgres::Transaction`.
+    pub fn inner_mut(&mut self) -> &mut deadpool_postgres::Transaction<'a> {
+        &mut self.inner
     }
 }
 

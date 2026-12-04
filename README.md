@@ -102,6 +102,22 @@ let users = User::select()
     .order_by(User::COLUMNS.name)               // Default ascending
     .all(&pool)
     .await?;
+
+// Row-level locking inside a transaction
+use conservator::{RowLockStrength, RowLockWait};
+
+let next_job = Job::select()
+    .filter(Job::COLUMNS.status.eq("pending".to_string()))
+    .order_by(Job::COLUMNS.id)
+    .limit(1)
+    .for_update_skip_locked()
+    .optional(&tx)
+    .await?;
+
+// All four lock strengths & wait policies:
+// .for_update(), .for_no_key_update(), .for_share(), .for_key_share(),
+// .for_update_skip_locked(), .for_update_nowait(),
+// .lock(RowLockStrength::KeyShare, RowLockWait::NoWait)
 ```
 
 #### Custom Return Type with `Selectable`
@@ -203,6 +219,25 @@ let pk = CreateUser { name: "test".into(), email: "a@b.com".into() }
     .await?;
 
 // Commit (or rollback on drop)
+tx.commit().await?;
+```
+
+### Nested Transactions (Savepoints)
+
+```rust
+let mut conn = pool.get().await?;
+let mut tx = conn.begin().await?;
+
+// Create a named or auto-named savepoint
+{
+    let sp = tx.savepoint("optional_step").await?;
+    // Operations inside the savepoint...
+    // sp.commit().await?;   // RELEASE SAVEPOINT
+    sp.rollback().await?;    // ROLLBACK TO SAVEPOINT (also automatic on drop)
+}
+
+// Or use an auto-named savepoint via tx.transaction().await?
+// Outer transaction remains active even if the savepoint rolled back
 tx.commit().await?;
 ```
 

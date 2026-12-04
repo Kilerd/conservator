@@ -18,7 +18,8 @@ mod value;
 
 pub use builder::{
     DeleteBuilder, InsertBuilder, InsertManyBuilder, IntoOrderByExpr, IntoOrderedField, JoinType,
-    Order, OrderByExpr, OrderedField, SelectBuilder, UpdateBuilder, random,
+    Order, OrderByExpr, OrderedField, RowLockStrength, RowLockWait, SelectBuilder, UpdateBuilder,
+    random,
 };
 pub use conn::{Connection, PooledConnection, Transaction};
 pub use error::Error;
