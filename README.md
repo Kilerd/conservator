@@ -21,12 +21,13 @@ conservator = "0.2"
 tokio = { version = "1", features = ["full"] }
 ```
 
-### Connection Pool
+### Connection Pool & TLS
 
 ```rust
 use conservator::PooledConnection;
 
-// Create connection pool from URL
+// Create connection pool from URL (supports ?sslmode=disable|prefer|require|verify-full,
+// application_name, and connect_timeout)
 let pool = PooledConnection::from_url("postgres://user:pass@localhost:5432/dbname")?;
 
 // Get a connection
@@ -35,6 +36,30 @@ let conn = pool.get().await?;
 // Or use pool directly (acquires connection per query)
 let users = User::select().all(&pool).await?;
 ```
+
+#### Enabling TLS (`tls-rustls`)
+
+TLS support is opt-in via the `tls-rustls` feature (powered by `rustls` + `tokio-postgres-rustls` + `webpki-roots`):
+
+```toml
+[dependencies]
+conservator = { version = "0.2", features = ["tls-rustls"] }
+```
+
+```rust
+use conservator::PooledConnection;
+
+// Connect to a TLS-enabled PostgreSQL server using bundled Mozilla WebPKI roots
+let pool = PooledConnection::from_url(
+    "postgres://user:pass@db.example.com:5432/dbname?sslmode=verify-full",
+)?;
+```
+
+Supported `sslmode` values:
+- `disable`: Plaintext only (`NoTls`).
+- `prefer` (default when omitted): Negotiates TLS with `rustls` when `tls-rustls` is enabled and falls back to plaintext if the server does not support TLS; uses `NoTls` when `tls-rustls` is not enabled.
+- `require` / `verify-full`: Requires TLS. With `tls-rustls`, both verify the server certificate and hostname against `webpki-roots`; without `tls-rustls`, returns `Error::Tls`.
+- For private/self-signed CAs or mTLS, pass a custom connector via `PooledConnection::from_url_with_tls(url, tls)` or `PooledConnection::from_config_with_tls(config, tls)`.
 
 ### Define Domain Entity
 

@@ -21,11 +21,13 @@ pub use builder::{
     Order, OrderByExpr, OrderedField, RowLockStrength, RowLockWait, SelectBuilder, UpdateBuilder,
     random,
 };
-pub use conn::{Connection, PooledConnection, Transaction};
+pub use conn::{Connection, PooledConnection, SslMode, Transaction};
 pub use error::Error;
 pub use executor::Executor;
 pub use expression::{Expression, FieldInfo, Operator, SqlResult};
 pub use field::Field;
+#[cfg(feature = "tls-rustls")]
+pub use tokio_postgres_rustls::MakeRustlsConnect;
 pub use value::{IntoValue, SqlType, SqlTypeWrapper, Value};
 
 // Native migration support

@@ -23,6 +23,10 @@ pub enum Error {
     #[error("URL parse error: {0}")]
     UrlParse(String),
 
+    /// TLS configuration or initialization error
+    #[error("TLS error: {0}")]
+    Tls(String),
+
     /// Query returned more than one row
     #[error("Query returned {0} rows, expected one")]
     TooManyRows(usize),
