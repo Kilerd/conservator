@@ -110,7 +110,7 @@ fn default_rustls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
 #[cfg(all(feature = "tls-rustls-ring", not(feature = "tls-rustls")))]
 fn default_rustls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     // Opt-in `ring` fallback for environments where building `aws-lc-rs` is undesirable
-    // (for example, Windows without NASM or minimal cross-compilation toolchains).
+    // (for example, 32-bit Windows without NASM or constrained cross-compilation toolchains).
     #[allow(deprecated)]
     std::sync::Arc::new(rustls::crypto::ring::default_provider())
 }
@@ -1407,7 +1407,9 @@ impl PooledConnection {
     /// parameter values still return [`Error::UrlParse`]).
     ///
     /// When building a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider`
-    /// so applications with multiple crypto providers in their dependency graph do not panic.
+    /// so it does not rely on rustls' process-default `CryptoProvider`, which `ClientConfig::builder()`
+    /// cannot determine (and panics) when both `ring` and `aws_lc_rs` are enabled in the final
+    /// binary and no default was installed.
     ///
     /// # Example
     ///
@@ -3048,22 +3050,31 @@ mod tests {
     #[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
     #[test]
     fn test_default_rustls_provider_selection() {
-        let selected = default_rustls_provider();
-        let selected_rng = format!("{:?}", selected.secure_random);
+        // Tell the providers apart through public API rather than Debug output: aws-lc-rs offers
+        // the X25519MLKEM768 hybrid key exchange by default, ring does not implement ML-KEM.
+        fn kx_group_names(provider: &rustls::crypto::CryptoProvider) -> Vec<rustls::NamedGroup> {
+            provider
+                .kx_groups
+                .iter()
+                .map(|group| rustls::crypto::SupportedKxGroup::name(*group))
+                .collect()
+        }
+
+        let selected = kx_group_names(&default_rustls_provider());
 
         #[cfg(feature = "tls-rustls")]
         {
-            let expected = rustls::crypto::aws_lc_rs::default_provider();
-            assert_eq!(selected_rng, format!("{:?}", expected.secure_random));
-            assert_eq!(selected.cipher_suites, expected.cipher_suites);
+            let expected = kx_group_names(&rustls::crypto::aws_lc_rs::default_provider());
+            assert_eq!(selected, expected);
+            assert!(selected.contains(&rustls::NamedGroup::X25519MLKEM768));
         }
 
         #[cfg(all(feature = "tls-rustls-ring", not(feature = "tls-rustls")))]
         {
             #[allow(deprecated)]
-            let expected = rustls::crypto::ring::default_provider();
-            assert_eq!(selected_rng, format!("{:?}", expected.secure_random));
-            assert_eq!(selected.cipher_suites, expected.cipher_suites);
+            let expected = kx_group_names(&rustls::crypto::ring::default_provider());
+            assert_eq!(selected, expected);
+            assert!(!selected.contains(&rustls::NamedGroup::X25519MLKEM768));
         }
 
         // Building connectors must succeed explicitly via builder_with_provider without

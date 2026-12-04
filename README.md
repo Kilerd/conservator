@@ -44,10 +44,10 @@ TLS support is opt-in via the `tls-rustls` feature (powered by `rustls` + `tokio
 
 ```toml
 [dependencies]
-# Default TLS backend uses rustls + aws-lc-rs (requires a C compiler on Linux/macOS; NASM on Windows)
+# Default TLS backend: rustls + aws-lc-rs (compiles AWS-LC, so a C compiler is required; see the NASM note below)
 conservator = { version = "0.2", features = ["tls-rustls"] }
 
-# Alternative: rustls + ring (for Windows without NASM or minimal cross-compilation environments)
+# Alternative: rustls + ring (when building AWS-LC is not an option, or for a lighter build)
 # conservator = { version = "0.2", features = ["tls-rustls-ring"] }
 ```
 
@@ -89,10 +89,11 @@ Notes:
 - The host is percent-decoded too, so a Unix socket directory can be given as `postgresql://%2Fvar%2Frun%2Fpostgresql/db`.
 - Every query parameter must have the form `key=value`: a bare key such as `?user` returns `Error::UrlParse` instead of clearing the value. Values may themselves contain `=` (e.g. `options=-c%20search_path%3Dapp`), and empty segments (`&&`, a trailing `&`) are ignored.
 - Percent-encoded `user`, `password`, `dbname`, and query parameter keys/values are decoded per RFC 3986 (`+` is preserved literally; encode literal `%` as `%25`; malformed `%` escapes, NUL bytes, or invalid UTF-8 return `Error::UrlParse` without leaking credential values).
-- **Crypto provider & build requirements (`tls-rustls` vs `tls-rustls-ring`)**: `tls-rustls` defaults to `aws-lc-rs` (requires a C compiler on Linux/macOS and NASM on Windows when prebuilt objects are unavailable). Use `tls-rustls-ring` to select `ring` instead (for Windows without NASM or minimal cross-compile environments). When both `tls-rustls` and `tls-rustls-ring` are enabled simultaneously, `conservator` prefers `aws-lc-rs` and always constructs `rustls::ClientConfig` via `builder_with_provider(...)` so having both providers in the dependency graph never panics.
+- **Crypto provider & build requirements (`tls-rustls` vs `tls-rustls-ring`)**: `tls-rustls` uses `aws-lc-rs`, which compiles AWS-LC from C sources, so a C compiler is required (GCC/Clang on Linux/macOS, MSVC on Windows). On Windows x86-64, prebuilt NASM objects are used automatically; NASM itself is only needed on 32-bit x86 Windows or when `AWS_LC_SYS_PREBUILT_NASM=0` is set. Use `tls-rustls-ring` to select `ring` instead when building AWS-LC is not an option (for example 32-bit Windows without NASM, or a constrained cross-compilation toolchain) or for a lighter build. When both `tls-rustls` and `tls-rustls-ring` are enabled, `conservator` uses `aws-lc-rs`.
+- **Process-default `CryptoProvider`**: `conservator` builds every `rustls::ClientConfig` with `builder_with_provider(...)`, so its own connectors never rely on rustls' process-default provider and cannot panic for lack of one. As a library it deliberately does not install a process default. If the final binary enables both rustls providers (`ring` and `aws_lc_rs`, e.g. both `conservator` TLS features, or `tls-rustls-ring` next to another dependency that uses rustls' default features), rustls cannot pick a default, and other crates that call `ClientConfig::builder()` or `CryptoProvider::get_default()` panic at runtime unless the application installs one at startup, for example `rustls::crypto::aws_lc_rs::default_provider().install_default()`.
 - **MSRV note for `tls-rustls` / `tls-rustls-ring`**: Enabling either TLS feature pulls in `tokio-postgres-rustls` `0.14` → `sha2` `0.11`, whose newer `0.11.x` patch releases require Rust 1.88. Downstream workspaces using Cargo `resolver = "2"` on Rust 1.85–1.87 should switch to `resolver = "3"` (or `incompatible-rust-versions = "fallback"`) or pin `sha2 = "=0.11.0"` (`cargo update -p sha2 --precise 0.11.0`).
 - Query parameter names are strictly lowercase and fail closed (matching `libpq`): uppercase/mixed-case variants (e.g. `SSLMODE`, `sslMode`), valid-in-`libpq` but unsupported parameters (e.g. `sslcert`, `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`, `host`, `passfile`, `service`, `ssl`, `min_protocol_version`, `max_protocol_version`), and unrecognized query parameters all return distinct `Error::UrlParse` errors rather than being silently ignored; use `PooledConnection::from_config` / `from_config_with_tls` for unsupported options.
-- For client certificates (mTLS) or advanced `rustls` settings, pass a custom connector via `PooledConnection::from_url_with_tls(url, tls)` or `PooledConnection::from_config_with_tls(config, tls)`. When constructing a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider(...)` so applications with multiple crypto providers in their dependency graph do not panic.
+- For client certificates (mTLS) or advanced `rustls` settings, pass a custom connector via `PooledConnection::from_url_with_tls(url, tls)` or `PooledConnection::from_config_with_tls(config, tls)`. When constructing a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider(...)` so it does not depend on the process-default provider (see above).
 
 #### Prepared Statement Caching
 

@@ -39,7 +39,7 @@ jobs:
         run: docker info
 
       - name: Generate coverage report
-        run: cargo tarpaulin --verbose --timeout 300 --out xml --output-dir coverage --skip-clean --exclude-files 'conservator_macro/*' 'conservator/tests/*' 'conservator/benches/*'
+        run: cargo tarpaulin --locked --verbose --timeout 300 --out xml --output-dir coverage --skip-clean --exclude-files 'conservator_macro/*' 'conservator/tests/*' 'conservator/benches/*'
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4

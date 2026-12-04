@@ -51,9 +51,12 @@ use conservator::PooledConnection;
 // PooledConnection implements Clone (cheap Arc clone for shared app state) and credential-safe Debug.
 let pool = PooledConnection::from_url("postgres://user:pass@localhost:5432/db")?;
 
-// With feature `tls-rustls` (default: aws-lc-rs; requires C compiler on Linux/macOS, NASM on Windows)
-// or `tls-rustls-ring` (ring fallback for Windows without NASM / minimal cross-compile;
-// if both features are enabled, aws-lc-rs is preferred via explicit ClientConfig::builder_with_provider):
+// With feature `tls-rustls` (aws-lc-rs; needs a C compiler; Windows x86-64 uses prebuilt NASM objects,
+// NASM only needed on 32-bit x86 Windows or with AWS_LC_SYS_PREBUILT_NASM=0)
+// or `tls-rustls-ring` (ring, when building AWS-LC is not an option or for a lighter build;
+// if both features are enabled, aws-lc-rs is preferred via explicit ClientConfig::builder_with_provider).
+// conservator never relies on rustls' process-default provider and does not install one; if the binary
+// enables both rustls providers, call CryptoProvider::install_default() at startup for other crates:
 // Use sslmode=verify-full in production:
 let tls_pool = PooledConnection::from_url(
     "postgres://user:pass@db.example.com:5432/db?sslmode=verify-full",
