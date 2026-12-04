@@ -30,3 +30,6 @@ mod tls;
 
 #[path = "integration/statement_cache.rs"]
 mod statement_cache;
+
+#[path = "integration/upsert_types_errors.rs"]
+mod upsert_types_errors;

@@ -150,12 +150,34 @@ let summaries = User::select()
     .await?;
 ```
 
-### 6. Batch Operations
+### 6. Batch Operations & Upsert (`ON CONFLICT`)
 ```rust
+use conservator::ConflictTarget;
+
+// Single insert: execute(), returning_pk(), returning_pk_optional(),
+// returning_entity(), returning_entity_optional()
+let inserted = CreateUser { name: "Alice".into(), email: "alice@example.com".into() }
+    .insert::<User>()
+    .on_conflict_do_nothing(ConflictTarget::columns(["email"]))
+    .returning_entity_optional(&pool)
+    .await?; // Ok(None) on conflict without aborting an active transaction
+
+// Partial unique index or constraint upsert (DO UPDATE requires explicit target)
+let upserted = CreateUser { name: "Alice v2".into(), email: "alice@example.com".into() }
+    .insert::<User>()
+    .on_conflict_do_update(
+        ConflictTarget::columns_where(["email"], "deleted_at IS NULL"),
+        ["name"],
+    )
+    .returning_entity(&pool)
+    .await?;
+
+// Batch insert (also supports .on_conflict_do_nothing / .on_conflict_do_update)
 let ids = User::insert_many(vec![
     CreateUser { name: "Alice".into(), email: "alice@example.com".into() },
     CreateUser { name: "Bob".into(), email: "bob@example.com".into() },
 ])
+.on_conflict_do_nothing(ConflictTarget::constraint("uq_users_email"))
 .returning_pk(&pool)
 .await?;
 ```
@@ -305,11 +327,12 @@ Post::select()
 | bool | BOOLEAN | |
 | String | TEXT, VARCHAR | |
 | Vec<u8> | BYTEA | Binary data |
-| Vec<T> | Array types | T must be SqlType |
-| uuid::Uuid | UUID | Requires uuid feature |
-| chrono::DateTime | TIMESTAMPTZ | Requires chrono feature |
-| rust_decimal::Decimal | NUMERIC | Requires decimal feature |
-| serde_json::Value | JSONB | Requires serde_json feature |
+| Vec<bool>, Vec<i16/i32/i64>, Vec<f32/f64>, Vec<String>, Vec<Uuid> | Array types (`BOOL[]`, `INT*[]`, `FLOAT*[]`, `TEXT[]`, `UUID[]`) | Built-in `SqlType` |
+| uuid::Uuid | UUID | |
+| chrono::NaiveDate, NaiveTime, NaiveDateTime | DATE, TIME, TIMESTAMP | |
+| chrono::DateTime<Utc/Local/FixedOffset> | TIMESTAMPTZ | |
+| rust_decimal::Decimal | NUMERIC | |
+| serde_json::Value, conservator::Json<T> | JSON, JSONB | `Json<T>` wraps any `Serialize + DeserializeOwned` type |
 | Option<T> | Nullable | T must be SqlType |
 
 ## Custom Types
@@ -366,11 +389,19 @@ User::update()
 ## Error Handling
 
 ```rust
-use conservator::Error;
+use conservator::{Error, SqlState};
 
-match User::fetch_one_by_pk(&999, &pool).await {
-    Ok(user) => println!("Found: {:?}", user),
-    Err(Error::TooManyRows(0)) => println!("User not found"),
+match create_user.insert::<User>().execute(&pool).await {
+    Ok(rows) => println!("Inserted: {}", rows),
+    Err(e) if e.is_unique_violation() => {
+        println!("Duplicate on constraint {:?}", e.constraint_name());
+    }
+    Err(e) if e.is_foreign_key_violation() || e.is_check_violation() => {
+        println!("Constraint error {:?} ({:?})", e.sql_state(), e.constraint_name());
+    }
+    Err(e) if e.sql_state() == Some(&SqlState::SERIALIZATION_FAILURE) => {
+        println!("Retryable serialization failure");
+    }
     Err(e) => eprintln!("Database error: {}", e),
 }
 ```

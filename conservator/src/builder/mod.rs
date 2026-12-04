@@ -4,7 +4,7 @@ mod select;
 mod update;
 
 pub use delete::DeleteBuilder;
-pub use insert::{InsertBuilder, InsertManyBuilder};
+pub use insert::{ConflictTarget, InsertBuilder, InsertManyBuilder};
 pub use select::{RowLockStrength, RowLockWait, SelectBuilder};
 pub use update::UpdateBuilder;
 

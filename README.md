@@ -214,9 +214,17 @@ let summaries: Vec<UserSummary> = User::select()
     .await?;
 ```
 
-### INSERT
+### INSERT & Upsert (`ON CONFLICT`)
 
 ```rust
+use conservator::ConflictTarget;
+
+// Single insert - returning affected row count (no RETURNING)
+let affected = CreateUser { name: "test".into(), email: "a@b.com".into() }
+    .insert::<User>()
+    .execute(&pool)
+    .await?;
+
 // Single insert - returning primary key
 let pk = CreateUser { name: "test".into(), email: "a@b.com".into() }
     .insert::<User>()
@@ -229,11 +237,30 @@ let user = CreateUser { name: "test".into(), email: "a@b.com".into() }
     .returning_entity(&pool)
     .await?;
 
-// Batch insert
+// Idempotent insert (safe inside transactions; returns Ok(None) on conflict without aborting tx)
+let maybe_user = CreateUser { name: "test".into(), email: "a@b.com".into() }
+    .insert::<User>()
+    .on_conflict_do_nothing(ConflictTarget::columns(["email"]))
+    .returning_entity_optional(&pool)
+    .await?;
+
+// Partial unique index or named constraint target + DO UPDATE (upsert)
+let upserted = CreateUser { name: "updated".into(), email: "a@b.com".into() }
+    .insert::<User>()
+    .on_conflict_do_update(
+        ConflictTarget::columns_where(["email"], "deleted_at IS NULL"),
+        ["name"],
+    )
+    .returning_entity(&pool)
+    .await?;
+// Also supports ConflictTarget::Any (DO NOTHING only) and ConflictTarget::constraint("uq_users_email")
+
+// Batch insert (also supports .on_conflict_do_nothing / .on_conflict_do_update)
 let pks = User::insert_many(vec![
     CreateUser { name: "a".into(), email: "a@b.com".into() },
     CreateUser { name: "b".into(), email: "b@b.com".into() },
 ])
+.on_conflict_do_nothing(ConflictTarget::columns(["email"]))
 .returning_pk(&pool)
 .await?;  // Vec<i32>
 ```
@@ -357,11 +384,28 @@ User::COLUMNS.id.desc()       // Descending
 | `f32`, `f64` | `REAL`, `DOUBLE PRECISION` |
 | `bool` | `BOOLEAN` |
 | `String` | `TEXT`, `VARCHAR` |
+| `Vec<u8>` | `BYTEA` |
+| `Vec<bool>`, `Vec<i16/i32/i64>`, `Vec<f32/f64>`, `Vec<String>`, `Vec<Uuid>` | `BOOL[]`, `INT2/4/8[]`, `FLOAT4/8[]`, `TEXT[]`, `UUID[]` |
 | `uuid::Uuid` | `UUID` |
-| `chrono::DateTime<Utc>` | `TIMESTAMPTZ` |
+| `chrono::NaiveDate`, `NaiveTime`, `NaiveDateTime` | `DATE`, `TIME`, `TIMESTAMP` |
+| `chrono::DateTime<Utc/Local/FixedOffset>` | `TIMESTAMPTZ` |
 | `rust_decimal::Decimal` | `NUMERIC` |
-| `serde_json::Value` | `JSONB` |
+| `serde_json::Value`, `conservator::Json<T>` | `JSON`, `JSONB` |
 | `Option<T>` | Nullable columns |
+
+### Error Classification
+
+`conservator::Error` exposes PostgreSQL SQLSTATE and constraint helpers (`conservator::SqlState` is re-exported):
+
+```rust
+if let Err(err) = create_user.insert::<User>().execute(&pool).await {
+    if err.is_unique_violation() && err.constraint_name() == Some("uq_users_email") {
+        // Handle duplicate email (SQLSTATE 23505)
+    } else if err.is_foreign_key_violation() || err.is_check_violation() {
+        // Handle FK (23503) or CHECK (23514) violation; inspect err.sql_state() for others
+    }
+}
+```
 
 ## Custom Types with `SqlType`
 
