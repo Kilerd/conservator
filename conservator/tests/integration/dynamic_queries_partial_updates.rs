@@ -368,7 +368,7 @@ async fn test_expression_raw_exists_jsonb_tuple_cursors_count_and_exists() {
 
     // count() with DISTINCT ON / GROUP BY counts distinct groups cleanly
     let distinct_priorities = Task::select()
-        .distinct_on(vec![Task::COLUMNS.priority])
+        .distinct_on(Task::COLUMNS.priority)
         .filter(Task::COLUMNS.tenant_id.eq(1))
         .count(&pool)
         .await
