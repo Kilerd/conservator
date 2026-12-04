@@ -913,27 +913,37 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
     // empty, whatever order the two parameters appear in.
     config.application_name = application_name.or(fallback_application_name);
 
-    // Like libpq, a URL with only `hostaddr` (no host in the authority) connects to that address
-    // and uses it as the host name for TLS verification. Without this, deadpool would add its
-    // default Unix socket hosts and tokio-postgres would reject the host/hostaddr count mismatch.
-    if config.host.is_none() {
-        config.host = config.hostaddr.map(|addr| addr.to_string());
-    }
-
     // Matching libpq 16+, `sslrootcert=system` defaults omitted `sslmode` to `verify-full`,
     // so deadpool/tokio-postgres must require TLS rather than falling back to plaintext.
     if parsed_ssl_mode.is_none() && ssl_root_cert == Some(SslRootCert::System) {
         config.ssl_mode = Some(deadpool_postgres::SslMode::Require);
     }
+    let effective_ssl_mode = match (parsed_ssl_mode, &ssl_root_cert) {
+        (None, Some(SslRootCert::System)) => Some(SslMode::VerifyFull),
+        (mode, _) => mode,
+    };
+
+    // Like libpq, a URL with only `hostaddr` (no host in the authority) connects to that address
+    // and has no host name to verify: libpq sends no SNI and rejects `verify-full`, and so do we.
+    // For other modes the address also becomes the host (an IP server name, so rustls sends no
+    // SNI and `verify-ca` checks only the chain); without a host, deadpool would add its default
+    // Unix socket hosts and tokio-postgres would reject the host/hostaddr count mismatch.
+    if let Some(addr) = config.hostaddr.filter(|_| config.host.is_none()) {
+        if effective_ssl_mode == Some(SslMode::VerifyFull) {
+            return Err(Error::UrlParse(
+                "host name must be specified for verify-full: hostaddr alone gives no name to \
+                 check the server certificate against; put the server's host name in the URL \
+                 authority (e.g. postgres://db.example.com/db?hostaddr=...)"
+                    .to_string(),
+            ));
+        }
+        config.host = Some(addr.to_string());
+    }
 
     // Matching libpq 17+, `sslnegotiation=direct` is only valid with required-TLS modes
     // (`require`, `verify-ca`, `verify-full`, or omitted `sslmode` upgraded by `sslrootcert=system`).
     if ssl_negotiation_direct {
-        let effective_mode = match (parsed_ssl_mode, &ssl_root_cert) {
-            (None, Some(SslRootCert::System)) => Some(SslMode::VerifyFull),
-            (mode, _) => mode,
-        };
-        match effective_mode {
+        match effective_ssl_mode {
             Some(SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull) => {}
             Some(weak) => {
                 return Err(Error::UrlParse(format!(
@@ -1334,8 +1344,9 @@ impl PooledConnection {
     ///   `keepalives_count` / `keepalives_retries` (probe count)
     /// - `target_session_attrs`: `any`, `read-write`, or `read-only`
     /// - `load_balance_hosts`: `disable` or `random`
-    /// - `hostaddr`: numeric IPv4/IPv6 server address (also used as the host when the URL
-    ///   authority has none, matching `libpq`)
+    /// - `hostaddr`: numeric IPv4/IPv6 server address. When the URL authority has no host, the
+    ///   connection goes to that address without SNI, and `sslmode=verify-full` is rejected because
+    ///   there is no host name to verify (both as in `libpq`)
     /// - `user`, `password`, `dbname`, `port`: query overrides (take precedence over URI authority/path, matching `libpq`)
     /// - `gssencmode=disable` and `sslsni=1` (accepted as matching `tokio-postgres` / `rustls` behavior; other values return [`Error::UrlParse`])
     ///
@@ -1344,6 +1355,9 @@ impl PooledConnection {
     /// are decoded per RFC 3986 (`+` is preserved literally; encode literal `%` as `%25`; malformed
     /// escapes, NUL bytes, or non-UTF-8 sequences return [`Error::UrlParse`] without leaking values),
     /// so a Unix socket directory can be written as `postgresql://%2Fvar%2Frun%2Fpostgresql/db`.
+    /// PostgreSQL never offers TLS on Unix sockets, so a socket host needs `sslmode=disable` or
+    /// `prefer` (or no `sslmode`); `require` and `verify-*` fail to connect. This is stricter than
+    /// `libpq`, which ignores `sslmode` for Unix-domain sockets.
     /// Every query parameter must be `key=value`; a bare key returns [`Error::UrlParse`].
     ///
     /// Matching `libpq`, query parameter names are strictly lowercase and fail closed:
@@ -2697,6 +2711,38 @@ mod tests {
         let both =
             parse_url_to_config("postgres://db.example.com/app_db?hostaddr=192.0.2.10").unwrap();
         assert_eq!(both.config.host.as_deref(), Some("db.example.com"));
+
+        // Like libpq, verify-full needs a host name; the explicit mode and the default from
+        // sslrootcert=system are both rejected, while modes without a name check still work.
+        for query in [
+            "hostaddr=192.0.2.10&sslmode=verify-full",
+            "hostaddr=192.0.2.10&sslrootcert=system",
+            "sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem&hostaddr=192.0.2.10",
+        ] {
+            let err = parse_url_to_config(&format!("postgres:///app_db?{query}"))
+                .expect_err("verify-full without a host name must be rejected");
+            assert!(
+                matches!(err, Error::UrlParse(_))
+                    && err
+                        .to_string()
+                        .contains("host name must be specified for verify-full"),
+                "{query}: {err}"
+            );
+        }
+        for query in [
+            "hostaddr=192.0.2.10&sslmode=require",
+            "hostaddr=192.0.2.10&sslmode=verify-ca&sslrootcert=/etc/ssl/ca.pem",
+            "hostaddr=192.0.2.10&sslmode=prefer",
+        ] {
+            let parsed = parse_url_to_config(&format!("postgres:///app_db?{query}")).unwrap();
+            assert_eq!(parsed.config.host.as_deref(), Some("192.0.2.10"), "{query}");
+        }
+        assert!(
+            parse_url_to_config(
+                "postgres://db.example.com/app_db?hostaddr=192.0.2.10&sslmode=verify-full"
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -2713,6 +2759,17 @@ mod tests {
                 ))]
             );
         }
+
+        // Parsing keeps the requested mode; a TLS mode then fails at connect time because
+        // PostgreSQL never offers TLS on Unix sockets (libpq would ignore sslmode here).
+        let socket_tls =
+            parse_url_to_config("postgresql://%2Fvar%2Frun%2Fpostgresql/app_db?sslmode=require")
+                .unwrap();
+        assert_eq!(socket_tls.ssl_mode, Some(SslMode::Require));
+        assert_eq!(
+            socket_tls.config.host.as_deref(),
+            Some("/var/run/postgresql")
+        );
 
         let dashed = parse_url_to_config("postgres://db%2Dprimary.internal:5432/app_db").unwrap();
         assert_eq!(dashed.config.host.as_deref(), Some("db-primary.internal"));

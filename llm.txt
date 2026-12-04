@@ -40,9 +40,11 @@ use conservator::PooledConnection;
 // target_session_attrs=any|read-write|read-only, load_balance_hosts=disable|random, hostaddr,
 // user/password/dbname/port query overrides, gssencmode=disable, sslsni=1.
 // IPv6 literal hosts (`[::1]`) are stripped of brackets automatically. The host is percent-decoded,
-// so postgresql://%2Fvar%2Frun%2Fpostgresql/db names a Unix socket directory. hostaddr without a host
-// in the authority becomes the host. fallback_application_name applies whenever application_name is
-// absent or empty, in any order. A query parameter without `=` (e.g. `?user`) is an Error::UrlParse.
+// so postgresql://%2Fvar%2Frun%2Fpostgresql/db names a Unix socket directory (sockets need
+// sslmode=disable/prefer: PostgreSQL offers no TLS there; stricter than libpq, which ignores sslmode).
+// hostaddr without a host in the authority connects to that address without SNI; verify-full is
+// rejected there (no host name to verify), as in libpq. fallback_application_name applies whenever
+// application_name is absent or empty, in any order. A query parameter without `=` (e.g. `?user`) is an Error::UrlParse.
 // Non-lowercase keys (e.g. SSLMODE / sslMode), valid-in-libpq but unsupported params (sslcert, sslkey,
 // sslpassword, sslcrl, sslcrldir, host, passfile, service, ssl, min/max_protocol_version, etc.), and
 // unrecognized keys return distinct Error::UrlParse errors (use from_config / from_config_with_tls
