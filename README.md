@@ -260,6 +260,9 @@ How column references resolve once a query has a JOIN or an `.alias()`:
 - A field qualified with `.aliased("x")` always renders as `"x"."col"`.
 - An unaliased field of a table that appears **once** in `FROM`/`JOIN` uses that entry's alias (`.alias(...)`, `join_as(...)`, or an inline alias such as `.join("users u", ...)`), or the table name if the entry has no alias.
 - An unaliased field of a table that appears **more than once** (a self-join, or the same table joined twice) is ambiguous: `try_build()` and the execution methods return `Error::InvalidQuery`. Qualify every column of that table with `.aliased(...)`, giving the primary table an `.alias(...)` if needed. Inline aliases are rejected for such a table; use `join_as(...)`.
+- Tables are compared by name and, when both sides are schema-qualified, by schema: `app.users` and `audit.users` are different tables, while an unqualified `users` may be either.
+- Only the inline alias forms `table alias` and `table AS alias` are recognized. For anything else (`projects * p`, `projects AS p (a, b)`, a subquery), use `join_as(...)` and qualify the columns with `.aliased(...)`.
+- An inline alias follows SQL identifier folding: `.join("projects P", ...)` is referenced as `p`. Every `.aliased(...)` name and `for_update_of` / `lock_of` target must match a table or alias in `FROM`/`JOIN` exactly, otherwise `try_build()` returns `Error::InvalidQuery`.
 
 Other things to keep in mind:
 

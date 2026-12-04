@@ -164,7 +164,10 @@ Job::select()
 // are automatically table-qualified. An unaliased field resolves to the alias of the single
 // FROM/JOIN entry for its table (.alias(), join_as(), or inline "users u"); if that table appears
 // more than once (self-join), unaliased fields are rejected with Error::InvalidQuery, so use
-// .aliased(...) on every column of it. join/join_as table names must be &'static str; prefer
+// .aliased(...) on every column of it. Tables match by name, and by schema when both are qualified
+// (app.users != audit.users). Inline aliases: only "table alias" / "table AS alias" (other forms ->
+// join_as); they fold to lowercase ("projects P" is p). .aliased() names and for_update_of targets
+// must exist in FROM/JOIN or try_build fails. join/join_as table names must be &'static str; prefer
 // join_table::<J>(). eq_col never matches NULL = NULL (use Expression::raw with
 // IS NOT DISTINCT FROM). Expression::raw fragments are never auto-qualified: write "o"."col".
 // select_column*/select_columns do not check SQL types against the DTO (FromSql error at runtime).
