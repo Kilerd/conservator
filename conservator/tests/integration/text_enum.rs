@@ -376,3 +376,38 @@ async fn test_text_enum_direct_query_params_and_sql_macro() {
     assert_eq!(updated, 2);
     assert_eq!(count_by_status(Status::Inactive, &conn).await.unwrap(), 2);
 }
+
+#[tokio::test]
+async fn test_text_enum_unknown_database_value_returns_err() {
+    let pool = setup_test_db().await;
+    let conn = pool.get().await.unwrap();
+
+    // Insert a row containing a status value not represented in the Rust TextEnum
+    let bogus_id: i32 = conn
+        .query_scalar(
+            "INSERT INTO messages (content, message_type, status, priority) \
+             VALUES ('bad_row', 'inbound', 'bogus_status', 'low') RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // Reading via query_scalar::<Status> returns an error mentioning expected variants
+    let scalar_err = conn
+        .query_scalar::<Status>("SELECT status FROM messages WHERE id = $1", &[&bogus_id])
+        .await
+        .unwrap_err();
+    let scalar_err_chain = format!("{scalar_err:?}");
+    assert!(
+        scalar_err_chain.contains("expected one of"),
+        "expected invalid enum variant error, got: {scalar_err_chain}"
+    );
+
+    // Reading via #[sql(scalar)] -> Option<Status> also returns an error (does not swallow or panic)
+    let opt_err = find_message_status(bogus_id, &conn).await.unwrap_err();
+    let opt_err_chain = format!("{opt_err:?}");
+    assert!(
+        opt_err_chain.contains("expected one of"),
+        "expected invalid enum variant error from #[sql(scalar)] -> Option<Status>, got: {opt_err_chain}"
+    );
+}

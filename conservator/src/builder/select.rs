@@ -85,15 +85,87 @@ struct RowLock {
 }
 
 /// Extract the relation reference name (alias if present, otherwise unqualified table name)
-/// from a `FROM` / `JOIN` table expression such as `"jobs"`, `"public.jobs"`,
-/// `"jobs j"`, or `"public.jobs AS j"`.
+/// from a `FROM` / `JOIN` table expression, respecting double-quoted PostgreSQL identifiers
+/// that may contain whitespace, dots, or escaped `""` quotes (e.g. `"jobs"`, `"public.jobs"`,
+/// `"jobs j"`, `"public.jobs AS j"`, `"\"my table\""`, `"public.\"my.table\""`, or
+/// `"\"my schema\".\"my table\" AS \"my alias\""`).
 fn effective_relation_name(table_expr: &str) -> &str {
     let trimmed = table_expr.trim();
-    let last_token = trimmed.split_whitespace().last().unwrap_or(trimmed);
-    last_token.rsplit('.').next().unwrap_or(last_token)
+    if trimmed.is_empty() {
+        return trimmed;
+    }
+
+    // 1. Scan whitespace-separated tokens outside double quotes and keep the last token
+    //    (which is the alias when present, or the schema-qualified/unqualified table name).
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut last_token_start = 0;
+    let mut last_token_end = len;
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let tok_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() {
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        if i < len && bytes[i] == b'"' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        last_token_start = tok_start;
+        last_token_end = i;
+    }
+
+    let last_token = &trimmed[last_token_start..last_token_end];
+
+    // 2. Strip any schema prefix by finding the last `.` outside double quotes.
+    let tok_bytes = last_token.as_bytes();
+    let tok_len = tok_bytes.len();
+    let mut j = 0;
+    let mut after_last_dot = 0;
+    while j < tok_len {
+        if tok_bytes[j] == b'"' {
+            j += 1;
+            while j < tok_len {
+                if tok_bytes[j] == b'"' {
+                    j += 1;
+                    if j < tok_len && tok_bytes[j] == b'"' {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+        } else if tok_bytes[j] == b'.' {
+            j += 1;
+            after_last_dot = j;
+        } else {
+            j += 1;
+        }
+    }
+
+    &last_token[after_last_dot..]
 }
 
-/// Normalize a PostgreSQL relation identifier for comparison:
+/// Normalize a PostgreSQL relation identifier from a `FROM` / `JOIN` clause for comparison:
 /// unquoted identifiers fold to ASCII lowercase; double-quoted identifiers preserve case.
 fn normalize_relation_name(name: &str) -> String {
     let trimmed = name.trim();
@@ -136,6 +208,8 @@ impl RowLock {
                 .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
                 .collect::<Vec<_>>()
                 .join(", "),
+            // Never silently drop row locking in unchecked `build()` if an empty `OF` list
+            // was passed; fall back to locking the primary table (matching `.lock()`).
             _ => effective_relation_name(primary_table).to_string(),
         };
         format!(
@@ -391,9 +465,17 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     /// Add a PostgreSQL row-level locking clause targeting explicit table(s) or alias(es)
     /// (`FOR <strength> OF "t1", "t2" [NOWAIT | SKIP LOCKED]`).
     ///
-    /// Each table/alias name is safely quoted as a PostgreSQL identifier (`"` escaped as `""`).
-    /// Passing an empty list, empty name, or a name containing NUL bytes causes
+    /// Each entry is emitted as a **double-quoted (case-sensitive)** PostgreSQL identifier
+    /// (`"` escaped as `""`). Pass the exact, unqualified relation name or alias **without**
+    /// surrounding double quotes (for example, `"users"` for an unquoted `FROM users` table,
+    /// or `"Jobs"` for a quoted `FROM "Jobs"` table). Validation compares these explicit
+    /// targets case-sensitively against the normalized relation identifiers in `FROM` / `JOIN`
+    /// clauses so validation matches the generated SQL.
+    ///
+    /// Passing an empty list, an empty name, or a name containing NUL bytes causes
     /// [`Self::try_build`] / query execution to return [`crate::Error::InvalidQuery`].
+    /// Unchecked [`Self::build`] falls back to `OF <primary_table>` if the `OF` list is empty so
+    /// row locking is never silently dropped.
     ///
     /// See [`Self::lock`] for PostgreSQL restrictions with `DISTINCT`, `GROUP BY`, and
     /// outer joins.
@@ -497,7 +579,10 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
                 let mut targets = Vec::with_capacity(tables.len());
                 for table in tables {
                     crate::conn::quote_pg_ident(table)?;
-                    targets.push(normalize_relation_name(table));
+                    // Explicit `OF` names are emitted as double-quoted PostgreSQL identifiers
+                    // (case-sensitive), so compare using the exact string rather than folding
+                    // to lowercase like an unquoted identifier.
+                    targets.push(table.clone());
                 }
                 targets
             }
@@ -685,6 +770,11 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
     ///
     /// 返回包含 SQL 字符串和参数值的 SqlResult。
     /// 如需在构建阶段校验行锁与 `DISTINCT` / `GROUP BY` / 外连接的组合限制，请使用 [`Self::try_build`]。
+    ///
+    /// Note: `build()` does not return `Result`; if an empty `lock_of([])` / `for_update_of([])`
+    /// list was supplied, `build()` falls back to `OF <primary_table>` so row locking is never
+    /// silently dropped (whereas [`Self::try_build`], [`Self::one`], [`Self::all`], and
+    /// [`Self::optional`] return [`crate::Error::InvalidQuery`]).
     pub fn build(self) -> SqlResult {
         let limit = self.limit.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
         let offset = self.offset.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
@@ -1193,5 +1283,95 @@ mod tests {
             "SELECT \"id\" FROM users WHERE \"id\" > $1 ORDER BY \"id\" ASC LIMIT $2 OFFSET $3 FOR UPDATE OF users SKIP LOCKED"
         );
         assert_eq!(result.values.len(), 3);
+    }
+
+    #[test]
+    fn test_effective_relation_name_handles_quoted_spaces_dots_and_aliases() {
+        assert_eq!(effective_relation_name("jobs"), "jobs");
+        assert_eq!(effective_relation_name("public.jobs"), "jobs");
+        assert_eq!(effective_relation_name("jobs j"), "j");
+        assert_eq!(effective_relation_name("public.jobs AS j"), "j");
+        assert_eq!(effective_relation_name("\"my table\""), "\"my table\"");
+        assert_eq!(effective_relation_name("\"my.table\""), "\"my.table\"");
+        assert_eq!(
+            effective_relation_name("public.\"my.table\""),
+            "\"my.table\""
+        );
+        assert_eq!(
+            effective_relation_name("\"my schema\".\"my.table\""),
+            "\"my.table\""
+        );
+        assert_eq!(
+            effective_relation_name("\"my schema\".\"my table\" AS \"my alias\""),
+            "\"my alias\""
+        );
+        assert_eq!(
+            effective_relation_name("\"weird \"\"quoted\"\" name\""),
+            "\"weird \"\"quoted\"\" name\""
+        );
+    }
+
+    #[test]
+    fn test_lock_of_case_sensitivity_and_build_empty_of_behavior() {
+        // Explicit `lock_of` is case-sensitive (emitted as quoted identifier):
+        // LEFT JOIN "Projects" makes "Projects" nullable, NOT "projects".
+        let join_on = || Expression::comparison(id_field(), Operator::Eq, Value::new(1));
+        let err_exact_case = SelectBuilder::<TestUser>::new()
+            .left_join("\"Projects\"", join_on())
+            .for_update_of(["Projects"])
+            .try_build()
+            .unwrap_err();
+        assert!(matches!(err_exact_case, crate::Error::InvalidQuery(_)));
+
+        // Quoted table with dots on nullable side of LEFT JOIN is also caught
+        let err_dotted = SelectBuilder::<TestUser>::new()
+            .left_join("\"my schema\".\"my.projects\"", join_on())
+            .for_update_of(["my.projects"])
+            .try_build()
+            .unwrap_err();
+        assert!(matches!(err_dotted, crate::Error::InvalidQuery(_)));
+
+        // Quoted primary table "Jobs" vs unquoted LEFT JOIN jobs: explicit "Jobs" is NOT
+        // folded to "jobs" so it is not falsely rejected as nullable.
+        struct QuotedJobs;
+        impl Selectable for QuotedJobs {
+            const COLUMN_NAMES: &'static [&'static str] = &["id"];
+            fn from_row(_row: &crate::Row) -> Result<Self, crate::Error> {
+                Ok(Self)
+            }
+        }
+        #[async_trait::async_trait]
+        impl Domain for QuotedJobs {
+            const PK_FIELD_NAME: &'static str = "id";
+            const TABLE_NAME: &'static str = "\"Jobs\"";
+            type PrimaryKey = i32;
+            async fn save<E: Executor>(&self, _executor: &E) -> Result<(), crate::Error> {
+                Ok(())
+            }
+        }
+
+        let ok_distinct_case = SelectBuilder::<QuotedJobs>::new()
+            .left_join("jobs", join_on())
+            .for_update_of(["Jobs"])
+            .try_build()
+            .unwrap();
+        assert!(ok_distinct_case.sql.ends_with("FOR UPDATE OF \"Jobs\""));
+
+        // Unchecked build() with empty lock_of([]) falls back to OF <primary_table> so row
+        // locking is never silently dropped, while try_build() returns Error::InvalidQuery.
+        let built_empty = SelectBuilder::<TestUser>::new()
+            .for_update_of(Vec::<&str>::new())
+            .build();
+        assert!(
+            built_empty.sql.ends_with("FOR UPDATE OF users"),
+            "unchecked build() must fall back to locking primary table, got: {}",
+            built_empty.sql
+        );
+
+        let err_empty = SelectBuilder::<TestUser>::new()
+            .for_update_of(Vec::<&str>::new())
+            .try_build()
+            .unwrap_err();
+        assert!(matches!(err_empty, crate::Error::InvalidQuery(_)));
     }
 }

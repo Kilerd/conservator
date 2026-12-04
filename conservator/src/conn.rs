@@ -7,26 +7,29 @@ use async_trait::async_trait;
 use deadpool_postgres::{Config, Pool, Runtime};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+#[cfg(feature = "tls-rustls")]
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 use tokio_postgres::{NoTls, Row, Socket, types::FromSql, types::ToSql};
 
 /// SSL/TLS mode parsed from a PostgreSQL connection URL (`?sslmode=...`).
 ///
-/// Semantics are aligned with PostgreSQL's `libpq`, except that omitting `sslmode` always uses
-/// plaintext (`NoTls`) so enabling the `tls-rustls` Cargo feature is strictly additive and does
-/// not alter existing connections.
+/// Semantics are aligned with PostgreSQL's `libpq`, except that omitting `sslmode` (without
+/// `sslrootcert=system`) always uses plaintext (`NoTls`) so enabling the `tls-rustls` Cargo
+/// feature is strictly additive and does not alter existing connections.
 ///
 /// | `sslmode` | `libpq` behavior | `conservator` (`tls-rustls` enabled) | `conservator` (default features) |
 /// |---|---|---|---|
-/// | *(omitted)* | `prefer` (try TLS, no verify, fallback to plaintext) | Plaintext (`NoTls`, purely additive) | Plaintext (`NoTls`) |
+/// | *(omitted)* | `prefer` (`verify-full` if `sslrootcert=system`) | Plaintext (`NoTls`, purely additive), or `verify-full` if `sslrootcert=system` | Plaintext (`NoTls`), or `Err(Error::Tls)` if `sslrootcert=system` |
 /// | `disable` | Plaintext only | Plaintext (`NoTls`) | Plaintext (`NoTls`) |
 /// | `prefer` | Try TLS (no cert check); fallback to plaintext if server declines | Try TLS (no cert check); fallback to plaintext on server `'N'` | Plaintext (`NoTls`) |
-/// | `require` | Require TLS (no cert check; acts as `verify-ca` when `sslrootcert` is set) | Require TLS (no cert check; acts as `verify-ca` when `sslrootcert` is set) | `Err(Error::Tls)` |
-/// | `verify-ca` | Require TLS; verify certificate chain against CA (no hostname check) | Require TLS; verify cert chain against `sslrootcert` or `webpki-roots` (no hostname check) | `Err(Error::Tls)` |
-/// | `verify-full` | Require TLS; verify certificate chain and hostname | Require TLS; verify cert chain and hostname against `sslrootcert` or `webpki-roots` | `Err(Error::Tls)` |
+/// | `require` | Require TLS (no cert check; acts as `verify-ca` when `sslrootcert` is set) | Require TLS (no cert check; acts as `verify-ca` when PEM `sslrootcert` is set; rejects `sslrootcert=system`) | `Err(Error::Tls)` |
+/// | `verify-ca` | Require TLS; verify certificate chain against CA (no hostname check) | Require TLS; verify cert chain against explicit PEM `sslrootcert` (no hostname check; missing `sslrootcert` returns `Err(Error::UrlParse)`) | `Err(Error::Tls)` (or `UrlParse` if `sslrootcert` omitted) |
+/// | `verify-full` | Require TLS; verify certificate chain and hostname | Require TLS; verify cert chain and hostname against `sslrootcert` or bundled `webpki-roots` (`sslrootcert=system` also maps to `webpki-roots`) | `Err(Error::Tls)` |
 ///
 /// **Production recommendation:** Always use `sslmode=verify-full` (with `sslrootcert=/path/to/ca.pem`
 /// for private CAs) in production to protect against man-in-the-middle attacks.
@@ -40,14 +43,19 @@ pub enum SslMode {
     Prefer,
     /// Require TLS encryption without certificate verification (`sslmode=require`).
     ///
-    /// Matching `libpq`, if `sslrootcert` is also provided in the URL, certificate chain
-    /// verification (`verify-ca`) is enforced.
+    /// Matching `libpq`, if a PEM file `sslrootcert` is also provided in the URL, certificate
+    /// chain verification (`verify-ca`) is enforced (`sslrootcert=system` is rejected and
+    /// requires `sslmode=verify-full`).
     Require,
-    /// Require TLS and verify the server certificate chain against `sslrootcert` (or bundled
-    /// `webpki-roots` when omitted), without verifying the server hostname (`sslmode=verify-ca`).
+    /// Require TLS and verify the server certificate chain against an explicit PEM `sslrootcert`
+    /// file, without verifying the server hostname (`sslmode=verify-ca`).
+    ///
+    /// Omitting `sslrootcert` or passing `sslrootcert=system` returns [`Error::UrlParse`] so
+    /// public CAs are never trusted without hostname verification.
     VerifyCa,
     /// Require TLS with full certificate chain and hostname verification against `sslrootcert`
-    /// (or bundled `webpki-roots` when omitted) (`sslmode=verify-full`).
+    /// (or bundled Mozilla `webpki-roots` when omitted or set to `sslrootcert=system`)
+    /// (`sslmode=verify-full`).
     ///
     /// Recommended for production deployments.
     VerifyFull,
@@ -66,6 +74,16 @@ impl SslMode {
                 "unsupported sslmode '{}': expected one of disable, prefer, require, verify-ca, verify-full",
                 other
             ))),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Disable => "disable",
+            Self::Prefer => "prefer",
+            Self::Require => "require",
+            Self::VerifyCa => "verify-ca",
+            Self::VerifyFull => "verify-full",
         }
     }
 }
@@ -269,9 +287,9 @@ fn build_rustls_no_verify_connector() -> Result<tokio_postgres_rustls::MakeRustl
 
 #[cfg(feature = "tls-rustls")]
 fn build_rustls_verify_ca_connector(
-    ssl_root_cert: Option<&Path>,
+    ssl_root_cert: &Path,
 ) -> Result<tokio_postgres_rustls::MakeRustlsConnect, Error> {
-    let root_store = load_root_cert_store(ssl_root_cert)?;
+    let root_store = load_root_cert_store(Some(ssl_root_cert))?;
     let provider = default_rustls_provider();
     let webpki_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
         Arc::new(root_store),
@@ -307,11 +325,23 @@ fn build_rustls_verify_full_connector(
     Ok(tokio_postgres_rustls::MakeRustlsConnect::new(tls_config))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SslRootCert {
+    /// `sslrootcert=system` — mapped to bundled Mozilla `webpki-roots`.
+    ///
+    /// Matching `libpq`, requires (and defaults omitted `sslmode` to) `sslmode=verify-full`;
+    /// weaker modes (`disable`, `prefer`, `require`, `verify-ca`) are rejected with
+    /// [`Error::UrlParse`].
+    System,
+    /// Explicit PEM file path.
+    Path(PathBuf),
+}
+
 #[derive(Debug)]
 struct ParsedUrlConfig {
     config: Config,
     ssl_mode: Option<SslMode>,
-    ssl_root_cert: Option<PathBuf>,
+    ssl_root_cert: Option<SslRootCert>,
 }
 
 fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
@@ -339,7 +369,8 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
     }
 
     let mut parsed_ssl_mode: Option<SslMode> = None;
-    let mut ssl_root_cert: Option<PathBuf> = None;
+    let mut ssl_root_cert: Option<SslRootCert> = None;
+    let mut ssl_negotiation_direct = false;
 
     for (key, value) in parsed_url.query_pairs() {
         match key.as_ref() {
@@ -352,14 +383,60 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
                 if value.is_empty() {
                     return Err(Error::UrlParse("sslrootcert must not be empty".to_string()));
                 }
-                ssl_root_cert = Some(PathBuf::from(value.as_ref()));
+                if value.eq_ignore_ascii_case("system") {
+                    // Mapped to bundled Mozilla `webpki-roots` (unlike libpq, which reads the OS
+                    // trust store). Matching libpq, requires (and defaults omitted sslmode to)
+                    // `sslmode=verify-full`.
+                    ssl_root_cert = Some(SslRootCert::System);
+                } else {
+                    ssl_root_cert = Some(SslRootCert::Path(PathBuf::from(value.as_ref())));
+                }
             }
-            "sslcert" | "sslkey" | "sslpassword" => {
+            "sslnegotiation" => match value.to_ascii_lowercase().as_str() {
+                "postgres" => {
+                    ssl_negotiation_direct = false;
+                }
+                "direct" => {
+                    // `direct` (PostgreSQL 17 ALPN direct TLS) is not exposed by
+                    // deadpool-postgres/tokio-postgres, so we fall back to standard SSLRequest
+                    // negotiation without weakening TLS certificate verification.
+                    ssl_negotiation_direct = true;
+                }
+                other => {
+                    return Err(Error::UrlParse(format!(
+                        "invalid sslnegotiation '{}': expected one of postgres, direct",
+                        other
+                    )));
+                }
+            },
+            "channel_binding" => {
+                let binding = match value.to_ascii_lowercase().as_str() {
+                    "disable" => deadpool_postgres::ChannelBinding::Disable,
+                    "prefer" => deadpool_postgres::ChannelBinding::Prefer,
+                    "require" => deadpool_postgres::ChannelBinding::Require,
+                    other => {
+                        return Err(Error::UrlParse(format!(
+                            "invalid channel_binding '{}': expected one of disable, prefer, require",
+                            other
+                        )));
+                    }
+                };
+                config.channel_binding = Some(binding);
+            }
+            "sslcert" | "sslkey" | "sslpassword" | "sslcrl" | "sslcrldir" => {
                 return Err(Error::UrlParse(format!(
-                    "query parameter '{}' is not supported by from_url; pass a custom TLS \
-                     connector via `from_url_with_tls` or `from_config_with_tls`",
+                    "query parameter '{}' is not supported by from_url or from_url_with_tls; \
+                     remove it from the URL and configure TLS via `from_config_with_tls` instead",
                     key
                 )));
+            }
+            "host" => {
+                return Err(Error::UrlParse(
+                    "query parameter 'host' (Unix sockets / multi-host) is not supported by \
+                     from_url or from_url_with_tls; use `from_config` or `from_config_with_tls` \
+                     instead"
+                        .to_string(),
+                ));
             }
             "application_name" => {
                 if !value.is_empty() {
@@ -384,11 +461,85 @@ fn parse_url_to_config(url: &str) -> Result<ParsedUrlConfig, Error> {
         }
     }
 
+    // Matching libpq 16+, `sslrootcert=system` defaults omitted `sslmode` to `verify-full`,
+    // so deadpool/tokio-postgres must require TLS rather than falling back to plaintext.
+    if parsed_ssl_mode.is_none() && ssl_root_cert == Some(SslRootCert::System) {
+        config.ssl_mode = Some(deadpool_postgres::SslMode::Require);
+    }
+
+    // Matching libpq 17+, `sslnegotiation=direct` is only valid with required-TLS modes
+    // (`require`, `verify-ca`, `verify-full`, or omitted `sslmode` upgraded by `sslrootcert=system`).
+    if ssl_negotiation_direct {
+        let effective_mode = match (parsed_ssl_mode, &ssl_root_cert) {
+            (None, Some(SslRootCert::System)) => Some(SslMode::VerifyFull),
+            (mode, _) => mode,
+        };
+        match effective_mode {
+            Some(SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull) => {}
+            Some(weak) => {
+                return Err(Error::UrlParse(format!(
+                    "sslnegotiation=direct may not be used with sslmode={} \
+                     (requires require, verify-ca, or verify-full)",
+                    weak.as_str()
+                )));
+            }
+            None => {
+                return Err(Error::UrlParse(
+                    "sslnegotiation=direct requires sslmode=require, verify-ca, or verify-full"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
     Ok(ParsedUrlConfig {
         config,
         ssl_mode: parsed_ssl_mode,
         ssl_root_cert,
     })
+}
+
+/// Validate `sslmode` + `sslrootcert` combinations consistently across feature configurations.
+fn validate_ssl_mode_and_root_cert(
+    ssl_mode: Option<SslMode>,
+    ssl_root_cert: Option<&SslRootCert>,
+) -> Result<(Option<SslMode>, Option<&PathBuf>), Error> {
+    match (ssl_mode, ssl_root_cert) {
+        (None | Some(SslMode::VerifyFull), Some(SslRootCert::System)) => {
+            Ok((Some(SslMode::VerifyFull), None))
+        }
+        (Some(weak), Some(SslRootCert::System)) => Err(Error::UrlParse(format!(
+            "weak sslmode \"{}\" may not be used with sslrootcert=system (use verify-full)",
+            weak.as_str()
+        ))),
+        (Some(SslMode::VerifyCa), None) => Err(Error::UrlParse(
+            "sslmode=verify-ca requires an explicit sslrootcert PEM file path \
+             (or use sslmode=verify-full to verify against bundled webpki-roots)"
+                .to_string(),
+        )),
+        (mode, Some(SslRootCert::Path(path))) => Ok((mode, Some(path))),
+        (mode, None) => Ok((mode, None)),
+    }
+}
+
+/// Build a `tokio_postgres::Config` from `deadpool_postgres::Config`, explicitly forwarding
+/// fields that `deadpool-postgres` 0.14.x exposes on `Config` but omits in `get_pg_config()`.
+fn build_pg_config(
+    config: &Config,
+) -> Result<tokio_postgres::Config, deadpool_postgres::CreatePoolError> {
+    let mut pg_config = config
+        .get_pg_config()
+        .map_err(deadpool_postgres::CreatePoolError::Config)?;
+    if let Some(channel_binding) = config.channel_binding {
+        pg_config.channel_binding(channel_binding.into());
+    }
+    if let Some(target_session_attrs) = config.target_session_attrs {
+        pg_config.target_session_attrs(target_session_attrs.into());
+    }
+    if let Some(load_balance_hosts) = config.load_balance_hosts {
+        pg_config.load_balance_hosts(load_balance_hosts.into());
+    }
+    Ok(pg_config)
 }
 
 /// Default per-connection maximum number of cached prepared statements.
@@ -414,41 +565,66 @@ pub(crate) fn quote_pg_ident(ident: &str) -> Result<String, Error> {
     Ok(format!("\"{}\"", ident.replace('"', "\"\"")))
 }
 
+/// Locale-independent predicate matching PostgreSQL's
+/// `"cached plan must not change result type"` error (SQLSTATE `0A000`, emitted by
+/// `RevalidateCachedQuery` in PostgreSQL's `plancache.c`).
+///
+/// Checking `DbError::routine()` works even when the server configures localized
+/// `lc_messages`; English message matching is only used as a fallback if a proxy
+/// strips the `R` (routine) field from the wire error.
+fn matches_cached_plan_changed(
+    code: &tokio_postgres::error::SqlState,
+    routine: Option<&str>,
+    message: &str,
+) -> bool {
+    if *code != tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED {
+        return false;
+    }
+    match routine {
+        Some("RevalidateCachedQuery") => true,
+        None => message.contains("cached plan must not change result type"),
+        Some(_) => false,
+    }
+}
+
 /// Returns `true` when PostgreSQL rejects execution of a cached prepared statement because
-/// underlying DDL changed its result row type (SQLSTATE `0A000`:
-/// `"cached plan must not change result type"`).
+/// underlying DDL changed its result row type (SQLSTATE `0A000`, `RevalidateCachedQuery`).
 fn is_cached_plan_changed_error(err: &tokio_postgres::Error) -> bool {
     let Some(db_err) = err.as_db_error() else {
         return false;
     };
-    *db_err.code() == tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED
-        && db_err
-            .message()
-            .contains("cached plan must not change result type")
+    matches_cached_plan_changed(db_err.code(), db_err.routine(), db_err.message())
 }
 
 #[derive(Debug, Default)]
 struct LruKeySet {
     tick: u64,
-    key_to_tick: HashMap<String, u64>,
-    tick_to_key: BTreeMap<u64, String>,
+    key_to_tick: HashMap<Arc<str>, u64>,
+    tick_to_key: BTreeMap<u64, Arc<str>>,
 }
 
 impl LruKeySet {
+    /// Mark `query` as most-recently-used.
+    ///
+    /// On a cache hit, moves the existing `Arc<str>` key to the new tick with zero heap
+    /// allocation; allocates once only when inserting a new SQL string.
     fn touch(&mut self, query: &str) {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
         if let Some(old_tick) = self.key_to_tick.get_mut(query) {
-            self.tick_to_key.remove(old_tick);
+            let prev_tick = *old_tick;
             *old_tick = tick;
-            self.tick_to_key.insert(tick, query.to_string());
+            if let Some(existing_key) = self.tick_to_key.remove(&prev_tick) {
+                self.tick_to_key.insert(tick, existing_key);
+            }
         } else {
-            self.key_to_tick.insert(query.to_string(), tick);
-            self.tick_to_key.insert(tick, query.to_string());
+            let key: Arc<str> = Arc::from(query);
+            self.key_to_tick.insert(Arc::clone(&key), tick);
+            self.tick_to_key.insert(tick, key);
         }
     }
 
-    fn evict_to_capacity(&mut self, max_capacity: usize) -> Vec<String> {
+    fn evict_to_capacity(&mut self, max_capacity: usize) -> Vec<Arc<str>> {
         let mut evicted = Vec::new();
         while self.key_to_tick.len() > max_capacity {
             if let Some((_, oldest_key)) = self.tick_to_key.pop_first() {
@@ -472,36 +648,44 @@ impl LruKeySet {
         self.tick_to_key.clear();
     }
 
+    fn is_empty(&self) -> bool {
+        self.key_to_tick.is_empty()
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.key_to_tick.len()
     }
 }
 
-struct PerConnectionLru {
-    cache: Weak<deadpool_postgres::StatementCache>,
-    keys: LruKeySet,
+/// Per-connection LRU state with its own `Mutex` so concurrent queries on different
+/// pooled connections never contend on a pool-wide lock.
+struct ConnectionLru<T = deadpool_postgres::StatementCache> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    id: u64,
+    cache: Weak<T>,
+    keys: Mutex<LruKeySet>,
 }
 
-#[derive(Default)]
-struct StatementCacheLruRegistry {
-    entries: Mutex<HashMap<usize, PerConnectionLru>>,
-}
-
-impl StatementCacheLruRegistry {
-    fn new() -> Self {
-        Self::default()
+impl<T> ConnectionLru<T> {
+    fn clear_keys(&self) {
+        let mut keys = self
+            .keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        keys.clear();
     }
+}
 
+impl ConnectionLru<deadpool_postgres::StatementCache> {
     fn sync_if_cache_empty(&self, cache: &Arc<deadpool_postgres::StatementCache>) {
         if cache.size() == 0 {
-            let id = Arc::as_ptr(cache) as usize;
-            let mut entries = self
-                .entries
+            let mut keys = self
+                .keys
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(entry) = entries.get_mut(&id) {
-                entry.keys.clear();
+            if !keys.is_empty() {
+                keys.clear();
             }
         }
     }
@@ -512,50 +696,111 @@ impl StatementCacheLruRegistry {
         query: &str,
         max_capacity: usize,
     ) {
-        let id = Arc::as_ptr(cache) as usize;
         let evicted = {
-            let mut entries = self
-                .entries
+            let mut keys = self
+                .keys
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !entries.contains_key(&id) {
-                entries.retain(|_, entry| entry.cache.strong_count() > 0);
-            }
-            let entry = entries.entry(id).or_insert_with(|| PerConnectionLru {
-                cache: Arc::downgrade(cache),
-                keys: LruKeySet::default(),
-            });
-            entry.keys.touch(query);
-            entry.keys.evict_to_capacity(max_capacity)
+            keys.touch(query);
+            keys.evict_to_capacity(max_capacity)
         };
 
-        // Drop removed `Statement` handles outside the lock so `tokio-postgres` immediately
-        // queues protocol-level `Close + Sync` messages to free server-side statements.
+        // Drop removed `Statement` handles outside the per-connection lock so `tokio-postgres`
+        // immediately queues protocol-level `Close + Sync` messages to free server-side statements.
         for old_query in evicted {
             drop(cache.remove(&old_query, &[]));
         }
     }
 
     fn remove(&self, cache: &Arc<deadpool_postgres::StatementCache>, query: &str) {
-        let id = Arc::as_ptr(cache) as usize;
         {
-            let mut entries = self
-                .entries
+            let mut keys = self
+                .keys
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(entry) = entries.get_mut(&id) {
-                entry.keys.remove(query);
-            }
+            keys.remove(query);
         }
         drop(cache.remove(query, &[]));
     }
+}
+
+/// Pool-level registry assigning each physical connection a unique monotonic ID and its
+/// own [`ConnectionLru`] instance.
+///
+/// Keying by monotonic ID (never by pointer address) and verifying live identity via
+/// `Weak::upgrade()` + `Arc::ptr_eq` guarantees freed-address reuse cannot alias a new
+/// connection onto a dead connection's LRU state. Queries execute solely against the
+/// checked-out connection's per-connection `Mutex` without touching this registry.
+struct StatementCacheLruRegistry<T = deadpool_postgres::StatementCache> {
+    next_id: AtomicU64,
+    connections: RwLock<HashMap<u64, Arc<ConnectionLru<T>>>>,
+}
+
+impl<T> Default for StatementCacheLruRegistry<T> {
+    fn default() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            connections: RwLock::new(HashMap::new()),
+        }
+    }
+}
+
+impl<T> StatementCacheLruRegistry<T> {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn get_or_register(&self, cache: &Arc<T>) -> Arc<ConnectionLru<T>> {
+        {
+            let connections = self
+                .connections
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for entry in connections.values() {
+                if entry
+                    .cache
+                    .upgrade()
+                    .is_some_and(|live| Arc::ptr_eq(&live, cache))
+                {
+                    return Arc::clone(entry);
+                }
+            }
+        }
+
+        let mut connections = self
+            .connections
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        connections.retain(|_, entry| entry.cache.strong_count() > 0);
+        for entry in connections.values() {
+            if entry
+                .cache
+                .upgrade()
+                .is_some_and(|live| Arc::ptr_eq(&live, cache))
+            {
+                return Arc::clone(entry);
+            }
+        }
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let entry = Arc::new(ConnectionLru {
+            id,
+            cache: Arc::downgrade(cache),
+            keys: Mutex::new(LruKeySet::default()),
+        });
+        connections.insert(id, Arc::clone(&entry));
+        entry
+    }
 
     fn clear(&self) {
-        let mut entries = self
-            .entries
-            .lock()
+        let mut connections = self
+            .connections
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.clear();
+        connections.retain(|_, entry| entry.cache.strong_count() > 0);
+        for entry in connections.values() {
+            entry.clear_keys();
+        }
     }
 }
 
@@ -591,21 +836,38 @@ impl PooledConnection {
     ///
     /// Supports query parameters:
     /// - `sslmode`: `disable`, `prefer`, `require`, `verify-ca`, or `verify-full`
-    /// - `sslrootcert`: path to a PEM CA certificate bundle (used by `verify-ca`, `verify-full`,
-    ///   and `require`; when omitted, bundled `webpki-roots` are used for `verify-ca` / `verify-full`)
+    /// - `sslrootcert`: path to a PEM CA certificate bundle, or `system`:
+    ///   - `sslrootcert=system` maps to the bundled Mozilla `webpki-roots` CA set (rather than
+    ///     reading the OS trust store as `libpq` does) and, matching `libpq`, requires (and
+    ///     defaults an omitted `sslmode` to) `sslmode=verify-full`; weaker modes (`disable`,
+    ///     `prefer`, `require`, `verify-ca`) return [`Error::UrlParse`].
+    ///   - `sslmode=verify-ca` requires an explicit PEM file path via `sslrootcert` (omitting it
+    ///     returns [`Error::UrlParse`] so public CAs are never trusted without hostname checks).
+    /// - `sslnegotiation`: `postgres` or `direct` (`direct` is accepted for compatibility with
+    ///   hosted PostgreSQL URIs when paired with `require`, `verify-ca`, or `verify-full` and
+    ///   falls back to standard PostgreSQL `SSLRequest` negotiation without weakening TLS
+    ///   verification; pairing `direct` with `disable`, `prefer`, or omitted `sslmode` returns
+    ///   [`Error::UrlParse`], matching `libpq`)
+    /// - `channel_binding`: `disable`, `prefer`, or `require` (mapped to
+    ///   `deadpool_postgres::Config::channel_binding`)
     /// - `application_name`: PostgreSQL session application name
     /// - `connect_timeout`: connection timeout in seconds (`0` disables timeout, matching `libpq`)
+    ///
+    /// Unsupported `libpq` security/routing parameters (`sslcert`, `sslkey`, `sslpassword`,
+    /// `sslcrl`, `sslcrldir`, `host`) return [`Error::UrlParse`] instead of being silently
+    /// ignored (configure custom TLS/Unix sockets via [`Self::from_config`] or
+    /// [`Self::from_config_with_tls`]); other unrecognized parameters are ignored.
     ///
     /// # TLS behavior (compared with `libpq`)
     ///
     /// | `sslmode` | `libpq` | `conservator` (`tls-rustls`) | `conservator` (default) |
     /// |---|---|---|---|
-    /// | *(omitted)* | `prefer` | Plaintext (`NoTls`, purely additive) | Plaintext (`NoTls`) |
-    /// | `disable` | Plaintext | Plaintext (`NoTls`) | Plaintext (`NoTls`) |
-    /// | `prefer` | TLS (no verify), fallback to plaintext | TLS (no verify), fallback on `'N'` | Plaintext (`NoTls`) |
-    /// | `require` | TLS (no verify); `verify-ca` if `sslrootcert` set | TLS (no verify); `verify-ca` if `sslrootcert` set | `Err(Error::Tls)` |
-    /// | `verify-ca` | TLS + CA chain check | TLS + CA chain check (`sslrootcert` or `webpki-roots`) | `Err(Error::Tls)` |
-    /// | `verify-full` | TLS + CA chain + hostname check | TLS + CA chain + hostname check (`sslrootcert` or `webpki-roots`) | `Err(Error::Tls)` |
+    /// | *(omitted)* | `prefer` (`verify-full` if `sslrootcert=system`) | Plaintext (`NoTls`), or `verify-full` if `sslrootcert=system` | Plaintext (`NoTls`), or `Err(Error::Tls)` if `sslrootcert=system` |
+    /// | `disable` | Plaintext | Plaintext (`NoTls`); rejects `sslrootcert=system` | Plaintext (`NoTls`); rejects `sslrootcert=system` |
+    /// | `prefer` | TLS (no verify), fallback to plaintext | TLS (no verify), fallback on `'N'`; rejects `sslrootcert=system` | Plaintext (`NoTls`); rejects `sslrootcert=system` |
+    /// | `require` | TLS (no verify); `verify-ca` if PEM `sslrootcert` set | TLS (no verify); `verify-ca` if PEM `sslrootcert` set; rejects `sslrootcert=system` | `Err(Error::Tls)` (`UrlParse` for `sslrootcert=system`) |
+    /// | `verify-ca` | TLS + CA chain check (`sslrootcert` required) | TLS + CA chain check (explicit PEM `sslrootcert` required) | `Err(Error::Tls)` (`UrlParse` if `sslrootcert` missing/`system`) |
+    /// | `verify-full` | TLS + CA chain + hostname check | TLS + CA chain + hostname check (PEM `sslrootcert` or bundled `webpki-roots` when omitted/`system`) | `Err(Error::Tls)` |
     ///
     /// **Production recommendation:** Always use `sslmode=verify-full` in production (adding
     /// `sslrootcert=/path/to/ca.pem` for private CAs). For client certificates (mTLS) or custom
@@ -629,16 +891,19 @@ impl PooledConnection {
         Self::create_pool_for_ssl_mode(
             parsed.config,
             parsed.ssl_mode,
-            parsed.ssl_root_cert.as_deref(),
+            parsed.ssl_root_cert.as_ref(),
         )
     }
 
     /// Create a connection pool from a PostgreSQL connection URL and a custom TLS connector.
     ///
-    /// Parses host, port, credentials, database name, `sslmode`, `application_name`, and
-    /// `connect_timeout` from `url` and configures the pool with the provided `tls` connector.
-    /// Certificate verification is controlled entirely by `tls` (any `sslrootcert` parameter in
-    /// `url` is not loaded automatically by this method).
+    /// Parses host, port, credentials, database name, `sslmode`, `sslrootcert`, `sslnegotiation`,
+    /// `channel_binding`, `application_name`, and `connect_timeout` from `url` and configures the
+    /// pool with the provided `tls` connector. Certificate verification is controlled entirely by
+    /// `tls` (so `sslrootcert` is accepted during URL parsing without enforcing `from_url`'s
+    /// `sslrootcert` + `sslmode` pairing rules; unsupported parameters such as `sslcert`,
+    /// `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`, `host`, and invalid `sslnegotiation` /
+    /// `channel_binding` values still return [`Error::UrlParse`]).
     ///
     /// When building a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider`
     /// so applications with multiple crypto providers in their dependency graph do not panic.
@@ -705,12 +970,19 @@ impl PooledConnection {
     /// # }
     /// ```
     pub fn from_config(config: Config) -> Result<Self, Error> {
-        let ssl_mode = config.ssl_mode.map(|mode| match mode {
-            deadpool_postgres::SslMode::Disable => SslMode::Disable,
-            deadpool_postgres::SslMode::Prefer => SslMode::Prefer,
-            deadpool_postgres::SslMode::Require => SslMode::Require,
-            _ => SslMode::Require,
-        });
+        let ssl_mode = match config.ssl_mode {
+            None => None,
+            Some(deadpool_postgres::SslMode::Disable) => Some(SslMode::Disable),
+            Some(deadpool_postgres::SslMode::Prefer) => Some(SslMode::Prefer),
+            Some(deadpool_postgres::SslMode::Require) => Some(SslMode::Require),
+            Some(other) => {
+                return Err(Error::Tls(format!(
+                    "unsupported deadpool_postgres::SslMode variant {:?}; \
+                     use `from_url` or `from_config_with_tls` instead",
+                    other
+                )));
+            }
+        };
         Self::create_pool_for_ssl_mode(config, ssl_mode, None)
     }
 
@@ -726,7 +998,14 @@ impl PooledConnection {
         T::TlsConnect: Sync + Send,
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
-        let pool = config.create_pool(Some(Runtime::Tokio1), tls)?;
+        let pg_config = build_pg_config(&config)?;
+        let manager =
+            deadpool_postgres::Manager::from_config(pg_config, tls, config.get_manager_config());
+        let pool = Pool::builder(manager)
+            .config(config.get_pool_config())
+            .runtime(Runtime::Tokio1)
+            .build()
+            .map_err(deadpool_postgres::CreatePoolError::Build)?;
         Ok(Self {
             pool,
             statement_cache_enabled: true,
@@ -760,10 +1039,14 @@ impl PooledConnection {
     ///
     /// **Automatic recovery after DDL (`0A000`):**
     /// - When caching is enabled and a query executed on [`Connection`] / [`PooledConnection`]
-    ///   fails with PostgreSQL SQLSTATE `0A000` (`cached plan must not change result type`),
+    ///   fails with PostgreSQL SQLSTATE `0A000` from `RevalidateCachedQuery`
+    ///   (`cached plan must not change result type`, matched independently of `lc_messages`),
     ///   `conservator` automatically evicts that stale statement and retries the query once.
-    /// - Inside a [`Transaction`], `conservator` evicts the stale statement and returns the
-    ///   error without retrying (because PostgreSQL has already aborted the transaction).
+    /// - Inside a [`Transaction`] (started via [`Connection::begin`]), `conservator` evicts
+    ///   the stale statement and returns the error without retrying (because PostgreSQL has
+    ///   already aborted the transaction). Prefer [`Connection::begin`] over manual raw-SQL
+    ///   `BEGIN` on [`Connection`] so transaction errors are never retried inside an aborted
+    ///   transaction.
     ///
     /// Note: Because [`PooledConnection`] implements [`Clone`], changing this setting affects
     /// only this handle (and connections subsequently checked out from it), not other clones.
@@ -830,18 +1113,24 @@ impl PooledConnection {
     /// Useful after running DDL / schema migrations on an existing pool. Because cloned
     /// [`PooledConnection`] handles share the same underlying `deadpool_postgres::Pool`,
     /// calling this clears cached statements across all clones and pooled connections.
+    ///
+    /// Note: Clears LRU tracking keys before clearing `deadpool-postgres`'s statement caches so
+    /// queries prepared concurrently during the clear window cannot leak past the LRU capacity
+    /// bound; if another task prepares a statement in the narrow window between the two steps,
+    /// LRU tracking self-heals on the next cache empty check.
     pub fn clear_statement_cache(&self) {
-        self.pool.manager().statement_caches.clear();
         self.statement_cache_lru.clear();
+        self.pool.manager().statement_caches.clear();
     }
 
     #[cfg(feature = "tls-rustls")]
     fn create_pool_for_ssl_mode(
         config: Config,
         ssl_mode: Option<SslMode>,
-        ssl_root_cert: Option<&Path>,
+        ssl_root_cert: Option<&SslRootCert>,
     ) -> Result<Self, Error> {
-        match (ssl_mode, ssl_root_cert) {
+        let (effective_mode, pem_path) = validate_ssl_mode_and_root_cert(ssl_mode, ssl_root_cert)?;
+        match (effective_mode, pem_path) {
             (None, None) | (Some(SslMode::Disable), _) => Self::from_config_with_tls(config, NoTls),
             (None, Some(_)) => Err(Error::Tls(
                 "sslrootcert requires an explicit sslmode (require, verify-ca, or verify-full)"
@@ -851,16 +1140,13 @@ impl PooledConnection {
                 let tls = build_rustls_no_verify_connector()?;
                 Self::from_config_with_tls(config, tls)
             }
-            (Some(SslMode::Require), Some(root_cert)) => {
-                let tls = build_rustls_verify_ca_connector(Some(root_cert))?;
+            (Some(SslMode::Require | SslMode::VerifyCa), Some(path)) => {
+                let tls = build_rustls_verify_ca_connector(path.as_path())?;
                 Self::from_config_with_tls(config, tls)
             }
-            (Some(SslMode::VerifyCa), root_cert) => {
-                let tls = build_rustls_verify_ca_connector(root_cert)?;
-                Self::from_config_with_tls(config, tls)
-            }
-            (Some(SslMode::VerifyFull), root_cert) => {
-                let tls = build_rustls_verify_full_connector(root_cert)?;
+            (Some(SslMode::VerifyCa), None) => unreachable!("validated above"),
+            (Some(SslMode::VerifyFull), path) => {
+                let tls = build_rustls_verify_full_connector(path.map(PathBuf::as_path))?;
                 Self::from_config_with_tls(config, tls)
             }
         }
@@ -870,9 +1156,10 @@ impl PooledConnection {
     fn create_pool_for_ssl_mode(
         config: Config,
         ssl_mode: Option<SslMode>,
-        ssl_root_cert: Option<&Path>,
+        ssl_root_cert: Option<&SslRootCert>,
     ) -> Result<Self, Error> {
-        match (ssl_mode, ssl_root_cert) {
+        let (effective_mode, pem_path) = validate_ssl_mode_and_root_cert(ssl_mode, ssl_root_cert)?;
+        match (effective_mode, pem_path) {
             (None, None) | (Some(SslMode::Disable | SslMode::Prefer), _) => {
                 Self::from_config_with_tls(config, NoTls)
             }
@@ -912,7 +1199,12 @@ impl PooledConnection {
 
     /// 获取一个连接
     ///
-    /// 返回一个 `Connection`，连接在使用完毕后会自动归还到连接池
+    /// 返回一个 `Connection`，连接在使用完毕后会自动归还到连接池。
+    ///
+    /// Note: Queries on [`Connection`] and [`Transaction`] touch only that connection's own
+    /// per-connection LRU mutex. Calling [`Executor`] methods directly on [`PooledConnection`]
+    /// checks out a connection via `get()` on every query, which takes a shared `RwLock` read
+    /// lock on the pool's LRU registry (scanning at most `pool.max_size` entries).
     ///
     /// # Example
     ///
@@ -928,11 +1220,14 @@ impl PooledConnection {
     /// ```
     pub async fn get(&self) -> Result<Connection, Error> {
         let client = self.pool.get().await?;
+        let conn_lru = self
+            .statement_cache_lru
+            .get_or_register(&client.statement_cache);
         Ok(Connection {
             client,
             statement_cache_enabled: self.statement_cache_enabled,
             statement_cache_capacity: self.statement_cache_capacity,
-            statement_cache_lru: Arc::clone(&self.statement_cache_lru),
+            conn_lru,
         })
     }
 }
@@ -947,6 +1242,12 @@ impl AsRef<Pool> for PooledConnection {
     }
 }
 
+/// Wrap an existing `deadpool_postgres::Pool` in a [`PooledConnection`].
+///
+/// Note: Each `PooledConnection::from(pool)` call creates an independent per-handle LRU
+/// tracking registry. To share a single LRU tracker across handles pointing to the same
+/// pool, clone an existing [`PooledConnection`] (`PooledConnection::clone()`) instead of
+/// calling `PooledConnection::from(pool.clone())` repeatedly.
 impl From<Pool> for PooledConnection {
     fn from(pool: Pool) -> Self {
         Self {
@@ -965,7 +1266,7 @@ pub struct Connection {
     client: deadpool_postgres::Client,
     statement_cache_enabled: bool,
     statement_cache_capacity: usize,
-    statement_cache_lru: Arc<StatementCacheLruRegistry>,
+    conn_lru: Arc<ConnectionLru>,
 }
 
 impl fmt::Debug for Connection {
@@ -1001,7 +1302,7 @@ impl Connection {
             inner: tx,
             statement_cache_enabled: self.statement_cache_enabled,
             statement_cache_capacity: self.statement_cache_capacity,
-            statement_cache_lru: Arc::clone(&self.statement_cache_lru),
+            conn_lru: Arc::clone(&self.conn_lru),
         })
     }
 
@@ -1047,10 +1348,10 @@ impl Connection {
     }
 
     async fn prepare_cached_lru(&self, query: &str) -> Result<tokio_postgres::Statement, Error> {
-        self.statement_cache_lru
+        self.conn_lru
             .sync_if_cache_empty(&self.client.statement_cache);
         let stmt = self.client.prepare_cached(query).await?;
-        self.statement_cache_lru.record_and_evict(
+        self.conn_lru.record_and_evict(
             &self.client.statement_cache,
             query,
             self.statement_cache_capacity,
@@ -1059,8 +1360,7 @@ impl Connection {
     }
 
     fn evict_cached_statement(&self, query: &str) {
-        self.statement_cache_lru
-            .remove(&self.client.statement_cache, query);
+        self.conn_lru.remove(&self.client.statement_cache, query);
     }
 
     /// 获取底层 client 引用
@@ -1087,7 +1387,7 @@ pub struct Transaction<'a> {
     inner: deadpool_postgres::Transaction<'a>,
     statement_cache_enabled: bool,
     statement_cache_capacity: usize,
-    statement_cache_lru: Arc<StatementCacheLruRegistry>,
+    conn_lru: Arc<ConnectionLru>,
 }
 
 impl fmt::Debug for Transaction<'_> {
@@ -1112,10 +1412,10 @@ impl<'a> Transaction<'a> {
     }
 
     async fn prepare_cached_lru(&self, query: &str) -> Result<tokio_postgres::Statement, Error> {
-        self.statement_cache_lru
+        self.conn_lru
             .sync_if_cache_empty(&self.inner.statement_cache);
         let stmt = self.inner.prepare_cached(query).await?;
-        self.statement_cache_lru.record_and_evict(
+        self.conn_lru.record_and_evict(
             &self.inner.statement_cache,
             query,
             self.statement_cache_capacity,
@@ -1124,8 +1424,7 @@ impl<'a> Transaction<'a> {
     }
 
     fn evict_cached_statement(&self, query: &str) {
-        self.statement_cache_lru
-            .remove(&self.inner.statement_cache, query);
+        self.conn_lru.remove(&self.inner.statement_cache, query);
     }
 
     /// 提交事务
@@ -1167,7 +1466,7 @@ impl<'a> Transaction<'a> {
             inner: sp,
             statement_cache_enabled: self.statement_cache_enabled,
             statement_cache_capacity: self.statement_cache_capacity,
-            statement_cache_lru: Arc::clone(&self.statement_cache_lru),
+            conn_lru: Arc::clone(&self.conn_lru),
         })
     }
 
@@ -1215,7 +1514,7 @@ impl<'a> Transaction<'a> {
             inner: sp,
             statement_cache_enabled: self.statement_cache_enabled,
             statement_cache_capacity: self.statement_cache_capacity,
-            statement_cache_lru: Arc::clone(&self.statement_cache_lru),
+            conn_lru: Arc::clone(&self.conn_lru),
         })
     }
 
@@ -1321,7 +1620,10 @@ impl Executor for Connection {
     where
         T: for<'r> FromSql<'r>,
     {
-        let row = self.query_one(query, params).await?;
+        let row = self
+            .query_opt(query, params)
+            .await?
+            .ok_or(Error::RowNotFound)?;
         row.try_get(0).map_err(Error::from)
     }
 
@@ -1425,7 +1727,10 @@ impl<'a> Executor for Transaction<'a> {
     where
         T: for<'r> FromSql<'r>,
     {
-        let row = self.query_one(query, params).await?;
+        let row = self
+            .query_opt(query, params)
+            .await?
+            .ok_or(Error::RowNotFound)?;
         row.try_get(0).map_err(Error::from)
     }
 
@@ -1595,8 +1900,8 @@ mod tests {
         assert_eq!(parsed.config.dbname.as_deref(), Some("app_db"));
         assert_eq!(parsed.ssl_mode, Some(SslMode::VerifyFull));
         assert_eq!(
-            parsed.ssl_root_cert.as_deref(),
-            Some(Path::new("/etc/ssl/ca.pem"))
+            parsed.ssl_root_cert,
+            Some(SslRootCert::Path(PathBuf::from("/etc/ssl/ca.pem")))
         );
         assert_eq!(
             parsed.config.ssl_mode,
@@ -1634,11 +1939,141 @@ mod tests {
         .expect_err("expected UrlParse error for empty sslrootcert");
         assert!(matches!(empty_root, Error::UrlParse(_)));
 
-        for param in ["sslcert=/tmp/c.pem", "sslkey=/tmp/k.pem", "sslpassword=pw"] {
+        for sys_val in ["system", "SYSTEM"] {
+            let sys_url = format!(
+                "postgres://alice:secret@localhost:5432/app_db?sslmode=verify-full&sslrootcert={sys_val}"
+            );
+            let parsed = parse_url_to_config(&sys_url)
+                .expect("sslrootcert=system must parse cleanly and map to bundled webpki-roots");
+            assert_eq!(parsed.ssl_mode, Some(SslMode::VerifyFull));
+            assert_eq!(parsed.ssl_root_cert, Some(SslRootCert::System));
+        }
+
+        // sslnegotiation accepts postgres and direct (case-insensitive) with required-TLS modes;
+        // rejects unknown values and rejects `direct` paired with weak/omitted sslmode.
+        for neg in ["postgres", "direct", "DIRECT"] {
+            let url = format!(
+                "postgres://alice:secret@localhost:5432/app_db?sslmode=verify-full&sslnegotiation={neg}"
+            );
+            assert!(parse_url_to_config(&url).is_ok());
+        }
+        // sslrootcert=system upgrades omitted sslmode to verify-full, so direct is valid there too
+        let sys_direct = parse_url_to_config(
+            "postgres://alice:secret@localhost:5432/app_db?sslrootcert=system&sslnegotiation=direct",
+        )
+        .unwrap();
+        assert_eq!(
+            sys_direct.config.ssl_mode,
+            Some(deadpool_postgres::SslMode::Require)
+        );
+        assert!(matches!(
+            parse_url_to_config(
+                "postgres://alice:secret@localhost:5432/app_db?sslnegotiation=bogus"
+            ),
+            Err(Error::UrlParse(_))
+        ));
+        for weak_direct in [
+            "postgres://alice:secret@localhost:5432/app_db?sslnegotiation=direct",
+            "postgres://alice:secret@localhost:5432/app_db?sslmode=disable&sslnegotiation=direct",
+            "postgres://alice:secret@localhost:5432/app_db?sslmode=prefer&sslnegotiation=direct",
+        ] {
+            let err = parse_url_to_config(weak_direct)
+                .expect_err("sslnegotiation=direct must reject weak/omitted sslmode");
+            assert!(matches!(err, Error::UrlParse(_)));
+        }
+
+        // channel_binding maps disable/prefer/require and propagates into tokio_postgres::Config
+        for (val, expected, expected_pg) in [
+            (
+                "disable",
+                deadpool_postgres::ChannelBinding::Disable,
+                tokio_postgres::config::ChannelBinding::Disable,
+            ),
+            (
+                "prefer",
+                deadpool_postgres::ChannelBinding::Prefer,
+                tokio_postgres::config::ChannelBinding::Prefer,
+            ),
+            (
+                "require",
+                deadpool_postgres::ChannelBinding::Require,
+                tokio_postgres::config::ChannelBinding::Require,
+            ),
+            (
+                "REQUIRE",
+                deadpool_postgres::ChannelBinding::Require,
+                tokio_postgres::config::ChannelBinding::Require,
+            ),
+        ] {
+            let url = format!(
+                "postgres://alice:secret@localhost:5432/app_db?sslmode=require&channel_binding={val}"
+            );
+            let parsed = parse_url_to_config(&url).unwrap();
+            assert_eq!(parsed.config.channel_binding, Some(expected));
+            let pg_cfg = build_pg_config(&parsed.config).unwrap();
+            assert_eq!(pg_cfg.get_channel_binding(), expected_pg);
+        }
+        assert!(matches!(
+            parse_url_to_config(
+                "postgres://alice:secret@localhost:5432/app_db?channel_binding=bogus"
+            ),
+            Err(Error::UrlParse(_))
+        ));
+
+        // Hosted PostgreSQL official URI formats parse cleanly:
+        // 1) verify-full + sslrootcert=system + sslnegotiation=direct
+        let ps_like = parse_url_to_config(
+            "postgresql://user:pass@db.region.example.com:5432/postgres\
+             ?sslmode=verify-full&sslrootcert=system&sslnegotiation=direct",
+        )
+        .unwrap();
+        assert_eq!(
+            ps_like.config.host.as_deref(),
+            Some("db.region.example.com")
+        );
+        assert_eq!(ps_like.config.port, Some(5432));
+        assert_eq!(ps_like.config.dbname.as_deref(), Some("postgres"));
+        assert_eq!(ps_like.ssl_mode, Some(SslMode::VerifyFull));
+        assert_eq!(ps_like.ssl_root_cert, Some(SslRootCert::System));
+
+        // 2) require + channel_binding=require
+        let channel_binding_uri = parse_url_to_config(
+            "postgresql://user:pass@ep-cool-host.us-east-2.example.com/appdb\
+             ?sslmode=require&channel_binding=require",
+        )
+        .unwrap();
+        assert_eq!(
+            channel_binding_uri.config.host.as_deref(),
+            Some("ep-cool-host.us-east-2.example.com")
+        );
+        assert_eq!(channel_binding_uri.config.dbname.as_deref(), Some("appdb"));
+        assert_eq!(channel_binding_uri.ssl_mode, Some(SslMode::Require));
+        assert_eq!(
+            channel_binding_uri.config.channel_binding,
+            Some(deadpool_postgres::ChannelBinding::Require)
+        );
+
+        for param in [
+            "sslcert=/tmp/c.pem",
+            "sslkey=/tmp/k.pem",
+            "sslpassword=pw",
+            "sslcrl=/tmp/crl.pem",
+            "sslcrldir=/tmp/crls",
+            "host=/var/run/postgresql",
+        ] {
             let url = format!("postgres://alice:secret@localhost:5432/app_db?{param}");
             let unsupported = parse_url_to_config(&url)
-                .expect_err("expected UrlParse error for unsupported client-cert URL parameter");
+                .expect_err("expected UrlParse error for unsupported libpq URL parameter");
             assert!(matches!(unsupported, Error::UrlParse(_)));
+            let msg = unsupported.to_string();
+            assert!(
+                msg.contains("from_config_with_tls"),
+                "error should direct caller to from_config_with_tls, got: {msg}"
+            );
+            assert!(
+                !msg.contains("via `from_url_with_tls`"),
+                "error must not suggest from_url_with_tls for parameters rejected there: {msg}"
+            );
         }
     }
 
@@ -1654,11 +2089,30 @@ mod tests {
     }
 
     #[test]
-    fn test_from_url_sslrootcert_without_sslmode_returns_tls_error() {
+    fn test_from_url_sslrootcert_and_verify_ca_rules() {
+        // PEM sslrootcert without sslmode returns Error::Tls
         let err =
             PooledConnection::from_url("postgres://u:p@localhost:5432/db?sslrootcert=/tmp/ca.pem")
-                .expect_err("sslrootcert without sslmode must fail");
+                .expect_err("PEM sslrootcert without sslmode must fail");
         assert!(matches!(err, Error::Tls(_)));
+
+        // sslrootcert=system with any weak sslmode returns Error::UrlParse (matching libpq)
+        for weak in ["disable", "prefer", "require", "verify-ca"] {
+            let url = format!("postgres://u:p@localhost:5432/db?sslmode={weak}&sslrootcert=system");
+            let err = PooledConnection::from_url(&url)
+                .expect_err("sslrootcert=system must reject weak sslmode");
+            assert!(
+                matches!(err, Error::UrlParse(_)),
+                "expected UrlParse for sslmode={weak}&sslrootcert=system, got {err:?}"
+            );
+            assert!(err.to_string().contains("verify-full"));
+        }
+
+        // sslmode=verify-ca without explicit PEM sslrootcert returns Error::UrlParse
+        let verify_ca_no_cert =
+            PooledConnection::from_url("postgres://u:p@localhost:5432/db?sslmode=verify-ca")
+                .expect_err("sslmode=verify-ca without sslrootcert must fail with UrlParse");
+        assert!(matches!(verify_ca_no_cert, Error::UrlParse(_)));
     }
 
     #[test]
@@ -1689,11 +2143,18 @@ mod tests {
     #[cfg(not(feature = "tls-rustls"))]
     #[test]
     fn test_from_url_tls_modes_fail_without_tls_feature() {
-        for mode in ["require", "verify-ca", "verify-full"] {
-            let url = format!("postgres://u:p@localhost:5432/db?sslmode={mode}");
-            let err = PooledConnection::from_url(&url)
+        for url in [
+            "postgres://u:p@localhost:5432/db?sslmode=require",
+            "postgres://u:p@localhost:5432/db?sslmode=verify-ca&sslrootcert=/tmp/ca.pem",
+            "postgres://u:p@localhost:5432/db?sslmode=verify-full",
+            "postgres://u:p@localhost:5432/db?sslrootcert=system",
+        ] {
+            let err = PooledConnection::from_url(url)
                 .expect_err("expected TLS error when tls-rustls feature is disabled");
-            assert!(matches!(err, Error::Tls(_)));
+            assert!(
+                matches!(err, Error::Tls(_)),
+                "expected Error::Tls for {url}, got {err:?}"
+            );
         }
 
         let mut cfg = Config::new();
@@ -1708,13 +2169,19 @@ mod tests {
     #[cfg(feature = "tls-rustls")]
     #[test]
     fn test_from_url_tls_modes_and_sslrootcert_errors_with_tls_feature() {
-        for mode in ["require", "verify-ca", "verify-full"] {
+        for mode in ["require", "verify-full"] {
             let url = format!("postgres://u:p@localhost:5432/db?sslmode={mode}");
             assert!(
                 PooledConnection::from_url(&url).is_ok(),
                 "sslmode={mode} should construct pool with tls-rustls enabled"
             );
         }
+
+        // sslrootcert=system alone defaults to verify-full and constructs pool cleanly
+        assert!(
+            PooledConnection::from_url("postgres://u:p@localhost:5432/db?sslrootcert=system")
+                .is_ok()
+        );
 
         // Missing sslrootcert file fails at pool creation time for require/verify-ca/verify-full
         for mode in ["require", "verify-ca", "verify-full"] {
@@ -1725,6 +2192,22 @@ mod tests {
                 .expect_err("missing sslrootcert file must fail with Error::Tls");
             assert!(matches!(err, Error::Tls(_)));
         }
+
+        // Hosted PostgreSQL URI combinations build pools cleanly when tls-rustls is enabled
+        assert!(
+            PooledConnection::from_url(
+                "postgresql://user:pass@db.region.example.com:5432/postgres\
+                 ?sslmode=verify-full&sslrootcert=system&sslnegotiation=direct"
+            )
+            .is_ok()
+        );
+        assert!(
+            PooledConnection::from_url(
+                "postgresql://user:pass@ep-cool-host.us-east-2.example.com/appdb\
+                 ?sslmode=require&channel_binding=require"
+            )
+            .is_ok()
+        );
 
         let mut cfg = Config::new();
         cfg.host = Some("localhost".to_string());
@@ -1760,19 +2243,26 @@ mod tests {
         lru.touch("q1");
         lru.touch("q2");
         lru.touch("q3");
-        assert_eq!(lru.evict_to_capacity(3), Vec::<String>::new());
+        assert!(lru.evict_to_capacity(3).is_empty());
 
-        // Touch q1 so q2 becomes the least-recently-used entry
+        // Touch q1 so q2 becomes the least-recently-used entry (reuses existing Arc<str>)
         lru.touch("q1");
         lru.touch("q4");
-        assert_eq!(lru.evict_to_capacity(3), vec!["q2".to_string()]);
+        let evicted: Vec<String> = lru
+            .evict_to_capacity(3)
+            .into_iter()
+            .map(|k| k.to_string())
+            .collect();
+        assert_eq!(evicted, vec!["q2".to_string()]);
         assert_eq!(lru.len(), 3);
 
         // Shrinking capacity evicts remaining oldest entries in LRU order (q3, then q1)
-        assert_eq!(
-            lru.evict_to_capacity(1),
-            vec!["q3".to_string(), "q1".to_string()]
-        );
+        let shrunk: Vec<String> = lru
+            .evict_to_capacity(1)
+            .into_iter()
+            .map(|k| k.to_string())
+            .collect();
+        assert_eq!(shrunk, vec!["q3".to_string(), "q1".to_string()]);
         assert_eq!(lru.len(), 1);
 
         // Explicit remove and clear
@@ -1782,5 +2272,90 @@ mod tests {
         lru.touch("q5");
         lru.clear();
         assert_eq!(lru.len(), 0);
+    }
+
+    #[test]
+    fn test_cached_plan_changed_detection_is_locale_independent() {
+        use tokio_postgres::error::SqlState;
+
+        // Matches RevalidateCachedQuery regardless of localized lc_messages text
+        assert!(matches_cached_plan_changed(
+            &SqlState::FEATURE_NOT_SUPPORTED,
+            Some("RevalidateCachedQuery"),
+            "缓存的计划不能更改结果类型",
+        ));
+        assert!(matches_cached_plan_changed(
+            &SqlState::FEATURE_NOT_SUPPORTED,
+            Some("RevalidateCachedQuery"),
+            "zwischengespeicherter Plan darf Ergebnistyp nicht ändern",
+        ));
+
+        // Rejects other 0A000 routines (e.g. FOR UPDATE + DISTINCT)
+        assert!(!matches_cached_plan_changed(
+            &SqlState::FEATURE_NOT_SUPPORTED,
+            Some("transformLockingClause"),
+            "FOR UPDATE is not allowed with DISTINCT clause",
+        ));
+
+        // Falls back to English message only when routine is absent (e.g. stripped by a proxy)
+        assert!(matches_cached_plan_changed(
+            &SqlState::FEATURE_NOT_SUPPORTED,
+            None,
+            "cached plan must not change result type",
+        ));
+        assert!(!matches_cached_plan_changed(
+            &SqlState::FEATURE_NOT_SUPPORTED,
+            None,
+            "some other unsupported feature",
+        ));
+
+        // Never matches non-0A000 SQLSTATEs
+        assert!(!matches_cached_plan_changed(
+            &SqlState::IN_FAILED_SQL_TRANSACTION,
+            Some("RevalidateCachedQuery"),
+            "cached plan must not change result type",
+        ));
+    }
+
+    #[test]
+    fn test_lru_registry_assigns_unique_monotonic_ids_and_prevents_address_reuse_aliasing() {
+        let registry: StatementCacheLruRegistry<usize> = StatementCacheLruRegistry::new();
+
+        let conn_a = Arc::new(1usize);
+        let lru_a1 = registry.get_or_register(&conn_a);
+        let lru_a2 = registry.get_or_register(&conn_a);
+        assert_eq!(lru_a1.id, lru_a2.id);
+        assert!(Arc::ptr_eq(&lru_a1, &lru_a2));
+
+        // Populate state on conn_a, then drop conn_a so its heap address may be reused
+        {
+            let mut keys = lru_a1.keys.lock().unwrap();
+            keys.touch("SELECT 1");
+            assert_eq!(keys.len(), 1);
+        }
+        let id_a = lru_a1.id;
+        drop(conn_a);
+        drop(lru_a1);
+        drop(lru_a2);
+
+        // New connections always get strictly increasing unique IDs and clean LRU state
+        let mut last_id = id_a;
+        for i in 2..=10usize {
+            let conn_new = Arc::new(i);
+            let lru_new = registry.get_or_register(&conn_new);
+            assert!(
+                lru_new.id > last_id,
+                "expected monotonic ID > {last_id}, got {}",
+                lru_new.id
+            );
+            last_id = lru_new.id;
+            assert!(lru_new.keys.lock().unwrap().is_empty());
+
+            // Registry clear empties keys even on an already checked-out ConnectionLru handle
+            lru_new.keys.lock().unwrap().touch("SELECT 2");
+            assert_eq!(lru_new.keys.lock().unwrap().len(), 1);
+            registry.clear();
+            assert!(lru_new.keys.lock().unwrap().is_empty());
+        }
     }
 }

@@ -30,9 +30,13 @@ pub struct CreateUser {
 ```rust
 use conservator::PooledConnection;
 
-// Plain / default (omitted sslmode always uses NoTls, even when `tls-rustls` is enabled)
-// Query params: sslmode=disable|prefer|require|verify-ca|verify-full, sslrootcert=<pem>,
-// application_name=<name>, connect_timeout=<seconds> (0 disables timeout).
+// Plain / default (omitted sslmode uses NoTls unless sslrootcert=system, which defaults to verify-full)
+// Query params: sslmode=disable|prefer|require|verify-ca|verify-full, sslrootcert=<pem>|system
+// (`system` maps to bundled webpki-roots and requires/defaults to verify-full; verify-ca requires a PEM path),
+// sslnegotiation=postgres|direct (`direct` falls back to SSLRequest and requires require/verify-ca/verify-full),
+// channel_binding=disable|prefer|require, application_name=<name>, connect_timeout=<seconds> (0 disables timeout).
+// Unsupported libpq security/routing params (sslcert, sslkey, sslpassword, sslcrl, sslcrldir,
+// host) return Error::UrlParse (use from_config / from_config_with_tls instead).
 // PooledConnection implements Clone (cheap Arc clone for shared app state) and credential-safe Debug.
 let pool = PooledConnection::from_url("postgres://user:pass@localhost:5432/db")?;
 
@@ -208,7 +212,8 @@ pub async fn find_name(id: i32) -> Option<String> {
 }
 ```
 - `#[derive(TextEnum)]` implements `SqlType`, `ToSql`, and `FromSql` — usable directly in `#[sql]` and `Executor` queries.
-- Named parameters (`:param`) support reuse, prefix-safe replacement (`:user` vs `:user_id`), and preserve `::type` casts, string literals, and comments.
+- Named parameters (`:param`) support reuse, prefix-safe replacement (`:user` vs `:user_id`), reject manual `$N` placeholders at compile time, and preserve `::type` casts, string literals, comments, numeric array slices (`[1:3]`), and `$` inside identifiers.
+- `#[sql(scalar)]` returns `Error::TooManyRows` on multiple rows for both `-> T` and `-> Option<T>`, and `Error::RowNotFound` on zero rows for `-> T`.
 
 ### 9. Migrations
 ```rust

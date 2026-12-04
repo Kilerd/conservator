@@ -27,6 +27,10 @@ pub enum Error {
     #[error("TLS error: {0}")]
     Tls(String),
 
+    /// Query returned no rows when one was expected
+    #[error("Query returned no rows, expected one")]
+    RowNotFound,
+
     /// Query returned more than one row
     #[error("Query returned {0} rows, expected one")]
     TooManyRows(usize),

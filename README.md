@@ -67,15 +67,20 @@ let private_ca_pool = PooledConnection::from_url(
 
 | `sslmode` | `libpq` | `conservator` (`tls-rustls` enabled) | `conservator` (default features) |
 |---|---|---|---|
-| *(omitted)* | `prefer` (try TLS, no verify, fallback) | Plaintext (`NoTls`) — enabling `tls-rustls` is strictly additive | Plaintext (`NoTls`) |
-| `disable` | Plaintext only | Plaintext (`NoTls`) | Plaintext (`NoTls`) |
-| `prefer` | Try TLS (no cert check); fallback to plaintext | Try TLS (no cert check); fallback to plaintext if server replies `'N'` | Plaintext (`NoTls`) |
-| `require` | Require TLS (no cert check; `verify-ca` if `sslrootcert` set) | Require TLS (no cert check; `verify-ca` if `sslrootcert` set) | `Err(Error::Tls)` |
-| `verify-ca` | Require TLS + CA chain check (no hostname check) | Require TLS + CA chain check (`sslrootcert` or `webpki-roots`) | `Err(Error::Tls)` |
-| `verify-full` | Require TLS + CA chain + hostname check | Require TLS + CA chain + hostname check (`sslrootcert` or `webpki-roots`) | `Err(Error::Tls)` |
+| *(omitted)* | `prefer` (`verify-full` if `sslrootcert=system`) | Plaintext (`NoTls`), or `verify-full` if `sslrootcert=system` | Plaintext (`NoTls`), or `Err(Error::Tls)` if `sslrootcert=system` |
+| `disable` | Plaintext only | Plaintext (`NoTls`); rejects `sslrootcert=system` | Plaintext (`NoTls`); rejects `sslrootcert=system` |
+| `prefer` | Try TLS (no cert check); fallback to plaintext | Try TLS (no cert check); fallback on `'N'`; rejects `sslrootcert=system` | Plaintext (`NoTls`); rejects `sslrootcert=system` |
+| `require` | Require TLS (no cert check; `verify-ca` if PEM `sslrootcert` set) | Require TLS (no cert check; `verify-ca` if PEM `sslrootcert` set; rejects `sslrootcert=system`) | `Err(Error::Tls)` (`UrlParse` for `sslrootcert=system`) |
+| `verify-ca` | Require TLS + CA chain check (`sslrootcert` required) | Require TLS + CA chain check (explicit PEM `sslrootcert` required) | `Err(Error::Tls)` (`UrlParse` if `sslrootcert` missing/`system`) |
+| `verify-full` | Require TLS + CA chain + hostname check | Require TLS + CA chain + hostname check (PEM `sslrootcert` or bundled `webpki-roots` when omitted/`system`) | `Err(Error::Tls)` |
 
 Notes:
 - `connect_timeout=0` disables the connection timeout (matching `libpq`).
+- `sslrootcert=system` maps to bundled Mozilla `webpki-roots` (rather than reading the OS trust store as `libpq` does) and, matching `libpq`, requires (and defaults an omitted `sslmode` to) `sslmode=verify-full`; weaker modes (`disable`, `prefer`, `require`, `verify-ca`) return `Error::UrlParse`.
+- `sslmode=verify-ca` requires an explicit PEM file path via `sslrootcert` (omitting it returns `Error::UrlParse` so public CAs are never trusted without hostname verification).
+- `sslnegotiation=postgres` and `sslnegotiation=direct` are accepted (`direct` falls back to standard PostgreSQL `SSLRequest` negotiation without weakening TLS verification, and requires `require`, `verify-ca`, or `verify-full`, matching `libpq`); other values or weak `sslmode` combinations return `Error::UrlParse`.
+- `channel_binding=disable|prefer|require` is mapped to `deadpool_postgres::Config::channel_binding`.
+- Unsupported `libpq` security/routing parameters (`sslcert`, `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`, `host`) return `Error::UrlParse` rather than being silently ignored; remove them from the URL and use `PooledConnection::from_config` / `from_config_with_tls` instead.
 - For client certificates (mTLS) or advanced `rustls` settings, pass a custom connector via `PooledConnection::from_url_with_tls(url, tls)` or `PooledConnection::from_config_with_tls(config, tls)`. When constructing a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider(...)` so applications with multiple crypto providers in their dependency graph do not panic.
 
 #### Prepared Statement Caching
@@ -184,6 +189,8 @@ let next_job = Job::select()
 // .lock(RowLockStrength::KeyShare, RowLockWait::NoWait),
 // .lock_of(RowLockStrength::Update, RowLockWait::SkipLocked, ["jobs", "projects"]),
 // .for_update_of(["jobs", "projects"])
+// Note: try_build(), one(), all(), and optional() validate locking rules (rejecting
+// DISTINCT, GROUP BY, empty OF lists, or nullable sides of outer joins with Error::InvalidQuery).
 ```
 
 #### Custom Return Type with `Selectable`
@@ -442,9 +449,9 @@ impl UserService {
 ```
 
 **Notes:**
-- Use named parameters (`:email`) instead of `$1`; repeated references reuse the same positional placeholder, prefix names like `:user` and `:user_id` do not collide, and PostgreSQL casts (`::type`), string literals, and comments are preserved.
+- Use named parameters (`:email`) instead of positional `$1` placeholders (manual `$N` placeholders are rejected at compile time); repeated references reuse the same positional placeholder, prefix names like `:user` and `:user_id` do not collide, and PostgreSQL casts (`::type`), string literals, comments, numeric array slices (`[1:3]`), and `$` inside identifiers are preserved.
 - `#[sql(execute)]` supports both `-> u64` (returns affected row count) and `-> ()`.
-- `#[sql(scalar)]` returns a single scalar value (`-> T` or `-> Option<T>`, where `Option<T>` maps both zero rows and SQL `NULL` to `None`).
+- `#[sql(scalar)]` returns a single scalar value (`-> T` or `-> Option<T>`, where `Option<T>` maps zero rows and SQL `NULL` to `None`, `-> T` returns `Error::RowNotFound` on zero rows, and both return `Error::TooManyRows` if multiple rows match).
 - `#[derive(TextEnum)]` implements `SqlType`, `tokio_postgres::types::ToSql`, and `FromSql`, so derived enums can be passed directly as parameters to `#[sql]` functions and `Executor` queries.
 
 ## Native Migration System
