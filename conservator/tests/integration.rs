@@ -24,3 +24,6 @@ mod text_enum;
 
 #[path = "integration/row_lock_savepoint.rs"]
 mod row_lock_savepoint;
+
+#[path = "integration/tls.rs"]
+mod tls;

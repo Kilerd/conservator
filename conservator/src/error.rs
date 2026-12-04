@@ -13,7 +13,7 @@ pub enum Error {
 
     /// deadpool-postgres 连接池创建错误
     #[error("Create pool error: {0}")]
-    CreatePool(#[from] deadpool::managed::CreatePoolError<deadpool_postgres::ConfigError>),
+    CreatePool(#[from] deadpool_postgres::CreatePoolError),
 
     /// deadpool-postgres 配置错误
     #[error("Config error: {0}")]
@@ -22,6 +22,10 @@ pub enum Error {
     /// URL 解析错误
     #[error("URL parse error: {0}")]
     UrlParse(String),
+
+    /// TLS configuration or initialization error
+    #[error("TLS error: {0}")]
+    Tls(String),
 
     /// Query returned more than one row
     #[error("Query returned {0} rows, expected one")]

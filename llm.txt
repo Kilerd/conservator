@@ -26,11 +26,26 @@ pub struct CreateUser {
 }
 ```
 
-### 2. Setup Connection Pool
+### 2. Setup Connection Pool & TLS
 ```rust
 use conservator::PooledConnection;
 
-let pool = PooledConnection::from_url("postgres://user:pass@localhost/db").await?;
+// Plain / default (omitted sslmode always uses NoTls, even when `tls-rustls` is enabled)
+// Query params: sslmode=disable|prefer|require|verify-ca|verify-full, sslrootcert=<pem>,
+// application_name=<name>, connect_timeout=<seconds> (0 disables timeout).
+// PooledConnection implements Clone (cheap Arc clone for shared app state) and credential-safe Debug.
+let pool = PooledConnection::from_url("postgres://user:pass@localhost:5432/db")?;
+
+// With feature `tls-rustls` enabled (use sslmode=verify-full in production):
+let tls_pool = PooledConnection::from_url(
+    "postgres://user:pass@db.example.com:5432/db?sslmode=verify-full",
+)?;
+// Private CA bundle:
+// "postgres://user:pass@db.internal:5432/db?sslmode=verify-full&sslrootcert=/path/to/ca.pem"
+
+// Custom TLS connector (e.g., mTLS):
+// PooledConnection::from_url_with_tls(url, custom_tls)?;
+// PooledConnection::from_config_with_tls(config, custom_tls)?;
 ```
 
 ### 3. Basic CRUD Operations

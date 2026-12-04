@@ -1,0 +1,534 @@
+//! Integration tests for URL sslmode parsing and TLS connections against real PostgreSQL.
+
+use conservator::{Executor, PooledConnection};
+use std::sync::OnceLock;
+use testcontainers::{Container, clients::Cli};
+use testcontainers_modules::postgres::Postgres;
+use tokio_postgres::NoTls;
+
+static DOCKER: OnceLock<Cli> = OnceLock::new();
+static PLAIN_CONTAINER: OnceLock<Container<'static, Postgres>> = OnceLock::new();
+
+fn docker() -> &'static Cli {
+    DOCKER.get_or_init(Cli::default)
+}
+
+fn plain_postgres() -> &'static Container<'static, Postgres> {
+    PLAIN_CONTAINER.get_or_init(|| docker().run(Postgres::default()))
+}
+
+#[tokio::test]
+async fn test_from_url_sslmode_disable_prefer_and_query_params() {
+    let port = plain_postgres().get_host_port_ipv4(5432);
+
+    // Default (omitted sslmode), sslmode=disable, and sslmode=prefer all connect to non-TLS Postgres
+    for suffix in ["", "?sslmode=disable", "?sslmode=prefer"] {
+        let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres{suffix}");
+        let pool = PooledConnection::from_url(&url).unwrap();
+        let val: i32 = pool.query_scalar("SELECT 1", &[]).await.unwrap();
+        assert_eq!(val, 1);
+        let ssl_active: bool = pool
+            .query_scalar(
+                "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(
+            !ssl_active,
+            "plaintext server must report ssl=false for suffix '{suffix}'"
+        );
+    }
+
+    // connect_timeout=0 disables timeout (matching libpq) rather than timing out immediately
+    let url_zero_timeout =
+        format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres?connect_timeout=0");
+    let pool_zero_timeout = PooledConnection::from_url(&url_zero_timeout).unwrap();
+    let val_zero: i32 = pool_zero_timeout
+        .query_scalar("SELECT 42", &[])
+        .await
+        .unwrap();
+    assert_eq!(val_zero, 42);
+
+    // application_name and connect_timeout parsed from URL query string
+    let url = format!(
+        "postgres://postgres:postgres@127.0.0.1:{port}/postgres\
+         ?sslmode=disable&application_name=conservator_tls_it&connect_timeout=5"
+    );
+    let pool = PooledConnection::from_url(&url).unwrap();
+    let app_name: String = pool
+        .query_scalar("SHOW application_name", &[])
+        .await
+        .unwrap();
+    assert_eq!(app_name, "conservator_tls_it");
+
+    // from_url_with_tls works with explicit NoTls
+    let pool_explicit = PooledConnection::from_url_with_tls(
+        &format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres?sslmode=disable"),
+        NoTls,
+    )
+    .unwrap();
+    let val: i32 = pool_explicit.query_scalar("SELECT 2", &[]).await.unwrap();
+    assert_eq!(val, 2);
+
+    // PooledConnection is Clone and safe to share across tasks; Debug never leaks credentials
+    let cloned = pool_explicit.clone();
+    let pool_dbg = format!("{:?}", cloned);
+    assert!(pool_dbg.contains("PooledConnection"));
+    assert!(!pool_dbg.contains("postgres:postgres"));
+
+    let mut conn = cloned.get().await.unwrap();
+    let conn_dbg = format!("{:?}", conn);
+    assert!(conn_dbg.contains("Connection"));
+    assert!(!conn_dbg.contains("postgres"));
+
+    let tx = conn.begin().await.unwrap();
+    let tx_dbg = format!("{:?}", tx);
+    assert!(tx_dbg.contains("Transaction"));
+    let val_tx: i32 = tx.query_scalar("SELECT 3", &[]).await.unwrap();
+    assert_eq!(val_tx, 3);
+    tx.commit().await.unwrap();
+}
+
+#[cfg(feature = "tls-rustls")]
+mod rustls_tests {
+    use super::*;
+    use conservator::MakeRustlsConnect;
+    use deadpool_postgres::Config;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::Arc;
+    use testcontainers::RunnableImage;
+
+    struct TlsPostgresFixture {
+        container: Container<'static, Postgres>,
+        cert_der: Vec<u8>,
+        ca_pem_path: PathBuf,
+        other_ca_pem_path: PathBuf,
+    }
+
+    static TLS_FIXTURE: OnceLock<TlsPostgresFixture> = OnceLock::new();
+
+    fn format_error_chain(err: &dyn std::error::Error) -> String {
+        let mut parts = vec![err.to_string()];
+        let mut current = err.source();
+        while let Some(src) = current {
+            parts.push(src.to_string());
+            current = src.source();
+        }
+        parts.join(" | ")
+    }
+
+    fn assert_tls_failure(err: &conservator::Error, context: &str) {
+        let chain = format_error_chain(err);
+        let lower = chain.to_ascii_lowercase();
+        assert!(
+            !lower.contains("timed out") && !lower.contains("timeout"),
+            "{context}: expected TLS error, got timeout: {chain}"
+        );
+        assert!(
+            lower.contains("tls")
+                || lower.contains("ssl")
+                || lower.contains("certificate")
+                || lower.contains("invalid")
+                || lower.contains("unknown")
+                || lower.contains("not valid for name")
+                || lower.contains("error performing"),
+            "{context}: expected TLS/certificate error, got: {chain}"
+        );
+    }
+
+    fn tls_postgres() -> &'static TlsPostgresFixture {
+        TLS_FIXTURE.get_or_init(|| {
+            let base_dir: PathBuf =
+                std::env::temp_dir().join(format!("conservator_tls_it_{}", uuid::Uuid::new_v4()));
+            let certs_dir = base_dir.join("certs");
+            let init_dir = base_dir.join("init");
+            std::fs::create_dir_all(&certs_dir).unwrap();
+            std::fs::create_dir_all(&init_dir).unwrap();
+
+            let ca_key_path = certs_dir.join("ca.key");
+            let ca_crt_path = certs_dir.join("ca.crt");
+            let ca_der_path = certs_dir.join("ca.der");
+            let other_ca_key_path = certs_dir.join("other_ca.key");
+            let other_ca_crt_path = certs_dir.join("other_ca.crt");
+            let key_path = certs_dir.join("server.key");
+            let csr_path = certs_dir.join("server.csr");
+            let ext_path = certs_dir.join("server.ext");
+            let crt_path = certs_dir.join("server.crt");
+
+            let ca_status = Command::new("openssl")
+                .args([
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    ca_key_path.to_str().unwrap(),
+                    "-out",
+                    ca_crt_path.to_str().unwrap(),
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=Conservator Test CA",
+                    "-addext",
+                    "basicConstraints=critical,CA:TRUE",
+                    "-addext",
+                    "keyUsage=critical,keyCertSign,cRLSign",
+                ])
+                .status()
+                .expect("openssl must be installed to run TLS integration tests");
+            assert!(ca_status.success(), "openssl CA req failed");
+
+            // Generate a second unrelated CA to verify sslrootcert rejects untrusted chains
+            let other_ca_status = Command::new("openssl")
+                .args([
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    other_ca_key_path.to_str().unwrap(),
+                    "-out",
+                    other_ca_crt_path.to_str().unwrap(),
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=Conservator Untrusted Other CA",
+                    "-addext",
+                    "basicConstraints=critical,CA:TRUE",
+                    "-addext",
+                    "keyUsage=critical,keyCertSign,cRLSign",
+                ])
+                .status()
+                .expect("openssl other CA req failed");
+            assert!(other_ca_status.success(), "openssl other CA req failed");
+
+            let der_status = Command::new("openssl")
+                .args([
+                    "x509",
+                    "-in",
+                    ca_crt_path.to_str().unwrap(),
+                    "-outform",
+                    "DER",
+                    "-out",
+                    ca_der_path.to_str().unwrap(),
+                ])
+                .status()
+                .expect("openssl x509 conversion failed");
+            assert!(der_status.success(), "openssl x509 DER conversion failed");
+
+            let csr_status = Command::new("openssl")
+                .args([
+                    "req",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    key_path.to_str().unwrap(),
+                    "-out",
+                    csr_path.to_str().unwrap(),
+                    "-subj",
+                    "/CN=localhost",
+                ])
+                .status()
+                .expect("openssl server csr failed");
+            assert!(csr_status.success(), "openssl server csr failed");
+
+            // SAN intentionally contains ONLY DNS:localhost (not IP:127.0.0.1) so connecting
+            // via 127.0.0.1 exercises hostname mismatch under verify-full vs verify-ca.
+            std::fs::write(
+                &ext_path,
+                "basicConstraints=critical,CA:FALSE\n\
+                 keyUsage=critical,digitalSignature,keyEncipherment\n\
+                 extendedKeyUsage=serverAuth\n\
+                 subjectAltName=DNS:localhost\n",
+            )
+            .unwrap();
+
+            let sign_status = Command::new("openssl")
+                .args([
+                    "x509",
+                    "-req",
+                    "-in",
+                    csr_path.to_str().unwrap(),
+                    "-CA",
+                    ca_crt_path.to_str().unwrap(),
+                    "-CAkey",
+                    ca_key_path.to_str().unwrap(),
+                    "-CAcreateserial",
+                    "-out",
+                    crt_path.to_str().unwrap(),
+                    "-days",
+                    "1",
+                    "-extfile",
+                    ext_path.to_str().unwrap(),
+                ])
+                .status()
+                .expect("openssl x509 sign failed");
+            assert!(sign_status.success(), "openssl x509 sign failed");
+
+            let cert_der = std::fs::read(&ca_der_path).unwrap();
+
+            let init_script_path = init_dir.join("00-enable-ssl.sh");
+            let init_script = "#!/bin/sh\n\
+set -e\n\
+cp /tls-certs/server.crt \"$PGDATA/server.crt\"\n\
+cp /tls-certs/server.key \"$PGDATA/server.key\"\n\
+chmod 600 \"$PGDATA/server.key\"\n\
+echo \"ssl = on\" >> \"$PGDATA/postgresql.conf\"\n\
+echo \"ssl_cert_file = 'server.crt'\" >> \"$PGDATA/postgresql.conf\"\n\
+echo \"ssl_key_file = 'server.key'\" >> \"$PGDATA/postgresql.conf\"\n";
+            std::fs::write(&init_script_path, init_script).unwrap();
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&base_dir, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                std::fs::set_permissions(&certs_dir, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                std::fs::set_permissions(&init_dir, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                std::fs::set_permissions(&crt_path, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                std::fs::set_permissions(&init_script_path, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+
+            let image = RunnableImage::from(Postgres::default())
+                .with_volume((certs_dir.to_string_lossy().into_owned(), "/tls-certs"))
+                .with_volume((
+                    init_dir.to_string_lossy().into_owned(),
+                    "/docker-entrypoint-initdb.d",
+                ));
+
+            let container = docker().run(image);
+
+            TlsPostgresFixture {
+                container,
+                cert_der,
+                ca_pem_path: ca_crt_path,
+                other_ca_pem_path: other_ca_crt_path,
+            }
+        })
+    }
+
+    fn custom_rustls_connector(cert_der: &[u8]) -> MakeRustlsConnect {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store
+            .add(rustls::pki_types::CertificateDer::from(cert_der.to_vec()))
+            .unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        MakeRustlsConnect::new(tls_config)
+    }
+
+    async fn query_ssl_active(pool: &PooledConnection) -> bool {
+        pool.query_scalar(
+            "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+            &[],
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_sslmode_require_verify_ca_and_verify_full_fail_on_plaintext_server() {
+        let port = plain_postgres().get_host_port_ipv4(5432);
+
+        for mode in ["require", "verify-ca", "verify-full"] {
+            let url = format!(
+                "postgres://postgres:postgres@127.0.0.1:{port}/postgres?sslmode={mode}&connect_timeout=5"
+            );
+            let pool = PooledConnection::from_url(&url).unwrap();
+            let err = pool
+                .get()
+                .await
+                .expect_err("required TLS modes must fail against a server without TLS");
+            assert_tls_failure(&err, &format!("sslmode={mode} on plaintext server"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sslmode_matrix_against_real_tls_postgres() {
+        let fixture = tls_postgres();
+        let port = fixture.container.get_host_port_ipv4(5432);
+        let ca_pem = fixture.ca_pem_path.to_str().unwrap();
+        let other_ca_pem = fixture.other_ca_pem_path.to_str().unwrap();
+        let tls = custom_rustls_connector(&fixture.cert_der);
+
+        // 1. Omitted sslmode stays plaintext (NoTls) even with tls-rustls enabled (purely additive)
+        let url_omitted =
+            format!("postgres://postgres:postgres@localhost:{port}/postgres?connect_timeout=5");
+        let pool_omitted = PooledConnection::from_url(&url_omitted).unwrap();
+        assert!(
+            !query_ssl_active(&pool_omitted).await,
+            "omitted sslmode must remain plaintext even when tls-rustls is enabled"
+        );
+
+        // 2. sslmode=disable connects without TLS even when the server supports SSL
+        let url_disable = format!(
+            "postgres://postgres:postgres@localhost:{port}/postgres?sslmode=disable&connect_timeout=5"
+        );
+        let pool_disable = PooledConnection::from_url(&url_disable).unwrap();
+        assert!(
+            !query_ssl_active(&pool_disable).await,
+            "sslmode=disable must not negotiate TLS"
+        );
+
+        // 3. sslmode=prefer connects over TLS against self-signed/private-CA server without failing cert check
+        let url_prefer = format!(
+            "postgres://postgres:postgres@localhost:{port}/postgres?sslmode=prefer&connect_timeout=5"
+        );
+        let pool_prefer = PooledConnection::from_url(&url_prefer).unwrap();
+        assert!(
+            query_ssl_active(&pool_prefer).await,
+            "sslmode=prefer must negotiate encrypted TLS against private-CA server"
+        );
+
+        // 4. sslmode=require without sslrootcert encrypts without verifying CA
+        let url_require = format!(
+            "postgres://postgres:postgres@localhost:{port}/postgres?sslmode=require&connect_timeout=5"
+        );
+        let pool_require = PooledConnection::from_url(&url_require).unwrap();
+        assert!(
+            query_ssl_active(&pool_require).await,
+            "sslmode=require without sslrootcert must encrypt without CA verification"
+        );
+
+        // 5. sslmode=require WITH sslrootcert behaves like verify-ca (matches libpq):
+        //    accepts valid CA even when hostname (127.0.0.1) is not in SAN, rejects wrong CA.
+        let url_require_ca = format!(
+            "postgres://postgres:postgres@127.0.0.1:{port}/postgres\
+             ?sslmode=require&sslrootcert={ca_pem}&connect_timeout=5"
+        );
+        let pool_require_ca = PooledConnection::from_url(&url_require_ca).unwrap();
+        assert!(
+            query_ssl_active(&pool_require_ca).await,
+            "sslmode=require with matching sslrootcert must succeed like verify-ca"
+        );
+
+        let url_require_wrong_ca = format!(
+            "postgres://postgres:postgres@localhost:{port}/postgres\
+             ?sslmode=require&sslrootcert={other_ca_pem}&connect_timeout=5"
+        );
+        let pool_require_wrong_ca = PooledConnection::from_url(&url_require_wrong_ca).unwrap();
+        let err_req_wrong = pool_require_wrong_ca
+            .get()
+            .await
+            .expect_err("sslmode=require with wrong sslrootcert must fail");
+        assert_tls_failure(&err_req_wrong, "sslmode=require with wrong sslrootcert");
+
+        // 6. sslmode=verify-ca with sslrootcert succeeds even when hostname (127.0.0.1) mismatches SAN
+        let url_verify_ca = format!(
+            "postgres://postgres:postgres@127.0.0.1:{port}/postgres\
+             ?sslmode=verify-ca&sslrootcert={ca_pem}&connect_timeout=5"
+        );
+        let pool_verify_ca = PooledConnection::from_url(&url_verify_ca).unwrap();
+        assert!(
+            query_ssl_active(&pool_verify_ca).await,
+            "sslmode=verify-ca with sslrootcert must verify CA chain and skip hostname check"
+        );
+
+        //    verify-ca with unrelated sslrootcert rejects the server certificate
+        let url_verify_ca_wrong = format!(
+            "postgres://postgres:postgres@localhost:{port}/postgres\
+             ?sslmode=verify-ca&sslrootcert={other_ca_pem}&connect_timeout=5"
+        );
+        let pool_verify_ca_wrong = PooledConnection::from_url(&url_verify_ca_wrong).unwrap();
+        let err_verify_ca_wrong = pool_verify_ca_wrong
+            .get()
+            .await
+            .expect_err("sslmode=verify-ca with unrelated sslrootcert must reject cert");
+        assert_tls_failure(
+            &err_verify_ca_wrong,
+            "sslmode=verify-ca with unrelated sslrootcert",
+        );
+
+        //    verify-ca without sslrootcert (webpki-roots) rejects private-CA cert
+        let url_verify_ca_default = format!(
+            "postgres://postgres:postgres@localhost:{port}/postgres?sslmode=verify-ca&connect_timeout=5"
+        );
+        let pool_verify_ca_default = PooledConnection::from_url(&url_verify_ca_default).unwrap();
+        let err_verify_ca_default = pool_verify_ca_default
+            .get()
+            .await
+            .expect_err("sslmode=verify-ca with default webpki roots must reject untrusted CA");
+        assert_tls_failure(
+            &err_verify_ca_default,
+            "sslmode=verify-ca with default webpki roots",
+        );
+
+        // 7. sslmode=verify-full without sslrootcert rejects private-CA / self-signed cert
+        let url_verify_full_default = format!(
+            "postgres://postgres:postgres@localhost:{port}/postgres?sslmode=verify-full&connect_timeout=5"
+        );
+        let pool_verify_full_default =
+            PooledConnection::from_url(&url_verify_full_default).unwrap();
+        let err_full_default = pool_verify_full_default
+            .get()
+            .await
+            .expect_err("sslmode=verify-full with default webpki roots must reject untrusted cert");
+        assert_tls_failure(
+            &err_full_default,
+            "sslmode=verify-full with default webpki roots",
+        );
+
+        // 8. sslmode=verify-full with matching sslrootcert AND matching hostname (localhost) succeeds
+        let url_verify_full_ok = format!(
+            "postgres://postgres:postgres@localhost:{port}/postgres\
+             ?sslmode=verify-full&sslrootcert={ca_pem}&connect_timeout=5"
+        );
+        let pool_verify_full_ok = PooledConnection::from_url(&url_verify_full_ok).unwrap();
+        assert!(
+            query_ssl_active(&pool_verify_full_ok).await,
+            "sslmode=verify-full with matching sslrootcert and hostname must succeed"
+        );
+
+        // 9. sslmode=verify-full with matching sslrootcert but mismatched hostname (127.0.0.1 not in SAN) fails
+        let url_verify_full_mismatch = format!(
+            "postgres://postgres:postgres@127.0.0.1:{port}/postgres\
+             ?sslmode=verify-full&sslrootcert={ca_pem}&connect_timeout=5"
+        );
+        let pool_verify_full_mismatch =
+            PooledConnection::from_url(&url_verify_full_mismatch).unwrap();
+        let err_mismatch = pool_verify_full_mismatch
+            .get()
+            .await
+            .expect_err("sslmode=verify-full must reject hostname mismatch even with trusted CA");
+        assert_tls_failure(&err_mismatch, "sslmode=verify-full hostname mismatch");
+
+        // 10. Custom TLS connector via from_url_with_tls and from_config_with_tls succeeds over TLS
+        let url_custom = format!(
+            "postgres://postgres:postgres@localhost:{port}/postgres?sslmode=verify-full&connect_timeout=5"
+        );
+        let pool_custom = PooledConnection::from_url_with_tls(&url_custom, tls.clone()).unwrap();
+        assert!(
+            query_ssl_active(&pool_custom).await,
+            "from_url_with_tls connection must be encrypted with TLS"
+        );
+
+        let mut config = Config::new();
+        config.host = Some("localhost".to_string());
+        config.port = Some(port);
+        config.user = Some("postgres".to_string());
+        config.password = Some("postgres".to_string());
+        config.dbname = Some("postgres".to_string());
+        config.ssl_mode = Some(deadpool_postgres::SslMode::Require);
+        let pool_cfg = PooledConnection::from_config_with_tls(config, tls).unwrap();
+        assert!(
+            query_ssl_active(&pool_cfg).await,
+            "from_config_with_tls connection must be encrypted with TLS"
+        );
+    }
+}

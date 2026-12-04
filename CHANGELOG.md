@@ -13,8 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`#[derive(TextEnum)]` `ToSql` / `FromSql` implementations**: Derived text enums can now be passed directly as query parameters in `Executor` methods and `#[sql]` functions, and read directly as scalar results.
 - **`SelectBuilder` row-level locking**: Added `RowLockStrength` (`Update`, `NoKeyUpdate`, `Share`, `KeyShare`), `RowLockWait` (`Wait`, `NoWait`, `SkipLocked`), `.lock(strength, wait)`, `.lock_of(strength, wait, tables)`, `.try_build()`, and convenience methods `.for_update()`, `.for_update_skip_locked()`, `.for_update_nowait()`, `.for_no_key_update()`, `.for_share()`, and `.for_key_share()` (defaulting to `OF <primary_table>` to avoid locking joined tables).
 - **`Transaction` savepoints (nested transactions)**: Added `Transaction::transaction(&mut self)` (auto-named PostgreSQL `SAVEPOINT`), `Transaction::savepoint(&mut self, name)` (named `SAVEPOINT` with PostgreSQL identifier quoting), and `Transaction::inner_mut(&mut self)`.
+- **TLS support via `tls-rustls` feature**: Added opt-in `rustls` TLS support (`tokio-postgres-rustls`, `rustls` with `ring`, and `webpki-roots`), re-exporting `MakeRustlsConnect` when enabled. Enabling the feature is strictly additive: omitting `sslmode` continues to use `NoTls`.
+- **URL `sslmode`, `sslrootcert`, & connection query parsing**: `PooledConnection::from_url` now parses `sslmode` (`disable`, `prefer`, `require`, `verify-ca`, `verify-full` with `libpq`-aligned verification semantics), `sslrootcert` (PEM CA file path for `verify-ca`, `verify-full`, and `require`), `application_name`, and `connect_timeout` (`0` disables timeout).
+- **Custom TLS constructors**: Added `PooledConnection::from_config_with_tls`, `PooledConnection::from_url_with_tls`, `SslMode`, and `Error::Tls`.
+- **`Clone` and credential-safe `Debug` for pool/connection types**: `PooledConnection` now implements `Clone` and custom `Debug` (reporting pool status metrics only, never leaking connection URLs or passwords); `Connection` and `Transaction` also implement credential-safe `Debug`.
+
+### Changed
+- **Breaking — new `Error::Tls` variant**: Added `Error::Tls(String)`. Because `Error` is not `#[non_exhaustive]`, exhaustive `match` expressions on `conservator::Error` must be updated to handle `Error::Tls`.
 
 ### Fixed
+- **`deadpool-postgres` 0.14.2 compatibility**: Removed direct `deadpool = "0.12"` dependency and switched `Error::CreatePool` to `deadpool_postgres::CreatePoolError`, eliminating version conflicts when downstream crates resolve `deadpool-postgres` 0.14.2 (which depends on `deadpool` 0.13).
 - **`#[sql]` named parameter parser**: Replaced regex/string replacement with a single-pass lexical scanner that assigns deterministic parameter indices, reuses placeholders for repeated parameters, prevents prefix collisions (e.g., `:user` vs `:user_id`), handles parameters at the start of SQL strings, and ignores colons inside string literals, quoted identifiers, comments, dollar-quoted strings, array slices, and PostgreSQL `::` type casts.
 - **Formatting & CI snapshots**: Fixed `rustfmt` diffs in `TextEnum` macro/test files and refreshed `trybuild` compile-fail `.stderr` snapshots for current stable `rustc` diagnostics.
 
