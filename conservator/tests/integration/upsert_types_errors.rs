@@ -126,6 +126,12 @@ struct CreateAccount {
     idempotency_key: Option<String>,
 }
 
+#[derive(Debug, Clone, Creatable)]
+struct PartialCreateAccount {
+    email: String,
+    name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RecordMetadata {
     version: u32,
@@ -382,6 +388,22 @@ async fn test_insert_builder_on_conflict_do_update_all_targets() {
     .await
     .unwrap_err();
     assert!(matches!(invalid_err, Error::InvalidQuery(_)));
+
+    // 5. Invalid DO UPDATE referencing a column omitted from the Creatable struct fails fast
+    //    with Error::InvalidQuery so EXCLUDED cannot overwrite existing data with defaults/NULL
+    let omitted_col_err = PartialCreateAccount {
+        email: "upsert@example.com".to_string(),
+        name: "Partial".to_string(),
+    }
+    .insert::<Account>()
+    .on_conflict_do_update(ConflictTarget::columns(["email"]), ["score"])
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert!(matches!(omitted_col_err, Error::InvalidQuery(_)));
+
+    let untouched = Account::fetch_one_by_pk(&original.id, &pool).await.unwrap();
+    assert_eq!(untouched.score, 77);
 }
 
 #[tokio::test]
@@ -457,10 +479,50 @@ async fn test_insert_many_builder_on_conflict_do_nothing_and_do_update() {
     .await
     .unwrap();
     assert_eq!(upserted.len(), 3);
-    assert_eq!(upserted[0].id, seed.id);
-    assert_eq!(upserted[0].name, "Alpha v2");
-    assert_eq!(upserted[0].score, 10);
-    assert_eq!(upserted[2].email, "d@example.com");
+    let alpha = upserted
+        .iter()
+        .find(|a| a.email == "a@example.com")
+        .expect("a@example.com should be in RETURNING rows");
+    assert_eq!(alpha.id, seed.id);
+    assert_eq!(alpha.name, "Alpha v2");
+    assert_eq!(alpha.score, 10);
+    let beta = upserted
+        .iter()
+        .find(|a| a.email == "b@example.com")
+        .expect("b@example.com should be in RETURNING rows");
+    assert_eq!(beta.name, "Beta v2");
+    assert_eq!(beta.score, 20);
+    let delta = upserted
+        .iter()
+        .find(|a| a.email == "d@example.com")
+        .expect("d@example.com should be in RETURNING rows");
+    assert_eq!(delta.name, "Delta");
+    assert_eq!(delta.score, 40);
+
+    // Duplicate conflict keys within the same DO UPDATE batch fail with PostgreSQL SQLSTATE 21000
+    // (`CARDINALITY_VIOLATION`: "ON CONFLICT DO UPDATE command cannot affect row a second time").
+    let dup_batch_err = Account::insert_many(vec![
+        CreateAccount {
+            email: "dup-in-batch@example.com".to_string(),
+            name: "First".to_string(),
+            score: 1,
+            idempotency_key: None,
+        },
+        CreateAccount {
+            email: "dup-in-batch@example.com".to_string(),
+            name: "Second".to_string(),
+            score: 2,
+            idempotency_key: None,
+        },
+    ])
+    .on_conflict_do_update(ConflictTarget::columns(["email"]), ["name", "score"])
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        dup_batch_err.sql_state(),
+        Some(&SqlState::CARDINALITY_VIOLATION)
+    );
 }
 
 #[tokio::test]

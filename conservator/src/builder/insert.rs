@@ -17,18 +17,21 @@ pub enum ConflictTarget {
     /// Match a unique index or constraint by column name(s):
     /// `ON CONFLICT ("col1", "col2")`.
     Columns(Vec<String>),
-    /// Match a partial unique index by column name(s) and an index predicate:
+    /// Match a partial unique index by column name(s) and a static index predicate:
     /// `ON CONFLICT ("col1", ...) WHERE <predicate>`.
     ///
     /// # Security
     ///
     /// The `WHERE` predicate is interpolated verbatim as raw SQL so it can match
     /// PostgreSQL's partial unique index definition (for example,
-    /// `"idempotency_key IS NOT NULL"` or `"deleted_at IS NULL"`). Pass only trusted,
-    /// static SQL predicates — **never** untrusted user input.
-    ColumnsWhere(Vec<String>, String),
+    /// `"idempotency_key IS NOT NULL"` or `"deleted_at IS NULL"`). Accepting only
+    /// `&'static str` prevents dynamically formatted untrusted input from being passed here.
+    ColumnsWhere(Vec<String>, &'static str),
     /// Match a named unique or exclusion constraint:
     /// `ON CONFLICT ON CONSTRAINT "constraint_name"`.
+    ///
+    /// Note that PostgreSQL only allows exclusion constraints with `DO NOTHING`
+    /// (`DO UPDATE` requires a unique constraint or unique index).
     Constraint(String),
 }
 
@@ -57,8 +60,9 @@ impl ConflictTarget {
     /// # Security
     ///
     /// The `predicate` is emitted verbatim as raw SQL matching the partial unique index
-    /// definition; pass only trusted static SQL, never untrusted user input.
-    pub fn columns_where<I, S>(columns: I, predicate: impl Into<String>) -> Self
+    /// definition and is restricted to `&'static str` so untrusted runtime strings cannot
+    /// be interpolated.
+    pub fn columns_where<I, S>(columns: I, predicate: &'static str) -> Self
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -68,7 +72,7 @@ impl ConflictTarget {
                 .into_iter()
                 .map(|s| s.as_ref().to_string())
                 .collect(),
-            predicate.into(),
+            predicate,
         )
     }
 
@@ -91,7 +95,7 @@ struct OnConflict {
 }
 
 impl OnConflict {
-    fn to_sql(&self) -> Result<String, Error> {
+    fn to_sql(&self, insert_columns: Option<&[String]>) -> Result<String, Error> {
         let target_sql = match &self.target {
             ConflictTarget::Any => {
                 if matches!(self.action, ConflictAction::DoUpdate(_)) {
@@ -139,6 +143,17 @@ impl OnConflict {
                 let mut assignments = Vec::with_capacity(update_cols.len());
                 for col in update_cols {
                     let quoted = crate::conn::quote_pg_ident(col)?;
+                    match insert_columns {
+                        Some(inserted) if !inserted.iter().any(|c| c == col) => {
+                            return Err(Error::InvalidQuery(format!(
+                                "ON CONFLICT DO UPDATE column '{}' is not in the INSERT column list \
+                                 ({:?}); EXCLUDED would evaluate to the column default or NULL and \
+                                 overwrite existing data",
+                                col, inserted
+                            )));
+                        }
+                        _ => {}
+                    }
                     assignments.push(format!("{quoted} = EXCLUDED.{quoted}"));
                 }
                 format!("DO UPDATE SET {}", assignments.join(", "))
@@ -147,6 +162,100 @@ impl OnConflict {
 
         Ok(format!("ON CONFLICT{} {}", target_sql, action_sql))
     }
+}
+
+/// Parse a `Creatable::get_columns()` column list such as `("email","name")` into unquoted
+/// PostgreSQL column names so `ON CONFLICT DO UPDATE` can validate that updated columns are
+/// present in the `INSERT` list.
+fn parse_insert_column_list(columns_sql: &str) -> Result<Vec<String>, Error> {
+    let trimmed = columns_sql.trim();
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or_else(|| {
+            Error::InvalidQuery(format!(
+                "malformed INSERT column list '{}': expected parenthesized column list",
+                columns_sql
+            ))
+        })?;
+
+    let mut cols = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut ident = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        ident.push('"');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    let ch = inner[i..].chars().next().unwrap();
+                    ident.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if !closed {
+                return Err(Error::InvalidQuery(format!(
+                    "unterminated quoted column name in INSERT column list '{}'",
+                    columns_sql
+                )));
+            }
+            cols.push(ident);
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() {
+                if bytes[i] != b',' {
+                    return Err(Error::InvalidQuery(format!(
+                        "expected ',' in INSERT column list '{}'",
+                        columns_sql
+                    )));
+                }
+                i += 1;
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            let ident = inner[start..i].trim();
+            if ident.is_empty() {
+                return Err(Error::InvalidQuery(format!(
+                    "empty column name in INSERT column list '{}'",
+                    columns_sql
+                )));
+            }
+            cols.push(ident.to_string());
+            if i < bytes.len() && bytes[i] == b',' {
+                i += 1;
+            }
+        }
+    }
+
+    if cols.is_empty() {
+        return Err(Error::InvalidQuery(
+            "INSERT column list must not be empty".to_string(),
+        ));
+    }
+
+    Ok(cols)
 }
 
 fn quote_column_list(cols: &[String]) -> Result<String, Error> {
@@ -232,10 +341,18 @@ impl<T: Domain, C: Creatable> InsertBuilder<T, C> {
 
     /// Add an `ON CONFLICT ... DO UPDATE SET "col" = EXCLUDED."col", ...` upsert clause.
     ///
-    /// `target` must be an explicit column list, partial-index target, or constraint name
-    /// (`ConflictTarget::Any` is rejected with [`Error::InvalidQuery`]). `update_columns`
-    /// must contain at least one column name; each column name is double-quoted as a
-    /// PostgreSQL identifier.
+    /// `target` must be an explicit column list, partial-index target, or unique constraint name
+    /// (`ConflictTarget::Any` is rejected with [`Error::InvalidQuery`]; PostgreSQL only supports
+    /// exclusion constraints with `DO NOTHING`). `update_columns` must contain at least one column
+    /// name; each column name is double-quoted as a PostgreSQL identifier.
+    ///
+    /// # `EXCLUDED` Column Validation
+    ///
+    /// In PostgreSQL, `EXCLUDED` represents the proposed insert row: any column omitted from the
+    /// [`Creatable`] struct evaluates to its column default or `NULL` in `EXCLUDED` and would
+    /// silently overwrite existing data. Every column in `update_columns` is therefore validated
+    /// at build time to be a subset of the `INSERT` column list; listing a column not present in
+    /// the [`Creatable`] struct returns [`Error::InvalidQuery`].
     ///
     /// Calling `on_conflict_*` multiple times replaces the previous conflict clause.
     pub fn on_conflict_do_update<I, S>(mut self, target: ConflictTarget, update_columns: I) -> Self
@@ -255,8 +372,12 @@ impl<T: Domain, C: Creatable> InsertBuilder<T, C> {
     }
 
     fn build_sql(&self, returning: Option<&str>) -> Result<String, Error> {
+        let columns_sql = self.data.get_columns();
         let conflict_sql = match &self.on_conflict {
-            Some(conflict) => format!(" {}", conflict.to_sql()?),
+            Some(conflict) => {
+                let inserted_cols = parse_insert_column_list(columns_sql)?;
+                format!(" {}", conflict.to_sql(Some(&inserted_cols))?)
+            }
             None => String::new(),
         };
         let returning_sql = match returning {
@@ -266,7 +387,7 @@ impl<T: Domain, C: Creatable> InsertBuilder<T, C> {
         Ok(format!(
             "INSERT INTO {} {} VALUES {}{}{}",
             T::TABLE_NAME,
-            self.data.get_columns(),
+            columns_sql,
             self.data.get_insert_sql(),
             conflict_sql,
             returning_sql
@@ -410,10 +531,20 @@ impl<T: Domain, C: Creatable> InsertManyBuilder<T, C> {
 
     /// Add an `ON CONFLICT ... DO UPDATE SET "col" = EXCLUDED."col", ...` clause to the batch insert.
     ///
-    /// `target` must be an explicit column list, partial-index target, or constraint name
-    /// (`ConflictTarget::Any` returns [`Error::InvalidQuery`]). Note that PostgreSQL does not
-    /// allow a single `INSERT ... ON CONFLICT DO UPDATE` statement to affect the same target
-    /// row twice within one batch.
+    /// `target` must be an explicit column list, partial-index target, or unique constraint name
+    /// (`ConflictTarget::Any` returns [`Error::InvalidQuery`]). Every column in `update_columns`
+    /// must be present in the [`Creatable`] `INSERT` column list (preventing `EXCLUDED` from
+    /// silently overwriting omitted columns with column defaults or `NULL`); otherwise
+    /// [`Error::InvalidQuery`] is returned.
+    ///
+    /// # Batch Duplicate Keys & `RETURNING` Order
+    ///
+    /// PostgreSQL does not allow a single `INSERT ... ON CONFLICT DO UPDATE` statement to affect
+    /// the same target row more than once; duplicate conflict keys within the same batch fail
+    /// with SQLSTATE `21000` (`SqlState::CARDINALITY_VIOLATION` — *"ON CONFLICT DO UPDATE command
+    /// cannot affect row a second time"*). Deduplicate input rows by the conflict key before
+    /// calling `insert_many` (`on_conflict_do_nothing` is unaffected). PostgreSQL also does not
+    /// guarantee that `RETURNING` rows from a batch upsert match the input slice order.
     pub fn on_conflict_do_update<I, S>(mut self, target: ConflictTarget, update_columns: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -440,21 +571,27 @@ impl<T: Domain, C: Creatable> InsertManyBuilder<T, C> {
             .join(", ")
     }
 
-    fn build_conflict_sql(&self) -> Result<String, Error> {
+    fn build_conflict_sql(&self, insert_columns: Option<&[String]>) -> Result<String, Error> {
         match &self.on_conflict {
-            Some(conflict) => Ok(format!(" {}", conflict.to_sql()?)),
+            Some(conflict) => Ok(format!(" {}", conflict.to_sql(insert_columns)?)),
             None => Ok(String::new()),
         }
     }
 
     fn build_sql(&self, returning: Option<&str>) -> Result<Option<String>, Error> {
-        // Validate conflict clause even if `data` is empty so invalid configurations fail fast.
-        let conflict_sql = self.build_conflict_sql()?;
         if self.data.is_empty() {
+            // Validate conflict clause even if `data` is empty so invalid configurations fail fast.
+            self.build_conflict_sql(None)?;
             return Ok(None);
         }
 
         let columns = self.data[0].get_columns();
+        let inserted_cols = if self.on_conflict.is_some() {
+            Some(parse_insert_column_list(columns)?)
+        } else {
+            None
+        };
+        let conflict_sql = self.build_conflict_sql(inserted_cols.as_deref())?;
         let values_sql = self.build_values_sql();
         let returning_sql = match returning {
             Some(cols) => format!(" RETURNING {}", cols),
@@ -654,10 +791,37 @@ mod tests {
         );
     }
 
+    struct DummyWeirdCreate;
+
+    impl Creatable for DummyWeirdCreate {
+        fn get_columns(&self) -> &str {
+            "(\"email\",\"weird\"\"col\")"
+        }
+
+        fn get_insert_sql(&self) -> &str {
+            "($1,$2)"
+        }
+
+        fn get_batch_insert_sql(&self, idx: usize) -> String {
+            format!("(${},${})", idx * 2 + 1, idx * 2 + 2)
+        }
+
+        fn get_values(&self) -> Vec<Value> {
+            vec![
+                "a@example.com".to_string().into_value(),
+                "val".to_string().into_value(),
+            ]
+        }
+
+        fn get_batch_values(&self, _idx: usize) -> Vec<Value> {
+            self.get_values()
+        }
+    }
+
     #[test]
     fn test_on_conflict_identifier_quoting_and_validation() {
         // Double quotes in column/constraint names are escaped as ""
-        let quoted = InsertBuilder::<DummyEntity, _>::new(sample_create())
+        let quoted = InsertBuilder::<DummyEntity, _>::new(DummyWeirdCreate)
             .on_conflict_do_update(
                 ConflictTarget::constraint("bad\"name; DROP TABLE users;--"),
                 ["weird\"col"],
@@ -666,6 +830,21 @@ mod tests {
             .unwrap();
         assert!(quoted.contains("ON CONSTRAINT \"bad\"\"name; DROP TABLE users;--\""));
         assert!(quoted.contains("\"weird\"\"col\" = EXCLUDED.\"weird\"\"col\""));
+
+        // update_columns must be a subset of INSERT columns so EXCLUDED cannot overwrite omitted
+        // columns with defaults/NULL
+        let err_omitted_col = InsertBuilder::<DummyEntity, _>::new(sample_create())
+            .on_conflict_do_update(ConflictTarget::columns(["email"]), ["role"])
+            .build_sql(None)
+            .unwrap_err();
+        assert!(matches!(err_omitted_col, Error::InvalidQuery(_)));
+        assert!(err_omitted_col.to_string().contains("role"));
+
+        let err_many_omitted_col = InsertManyBuilder::<DummyEntity, _>::new(vec![sample_create()])
+            .on_conflict_do_update(ConflictTarget::columns(["email"]), ["role"])
+            .build_sql(None)
+            .unwrap_err();
+        assert!(matches!(err_many_omitted_col, Error::InvalidQuery(_)));
 
         // ConflictTarget::Any with DO UPDATE is invalid in PostgreSQL
         let err_any_update = InsertBuilder::<DummyEntity, _>::new(sample_create())

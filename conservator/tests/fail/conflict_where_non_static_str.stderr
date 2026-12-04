@@ -1,0 +1,13 @@
+error[E0597]: `dynamic_predicate` does not live long enough
+ --> tests/fail/conflict_where_non_static_str.rs:6:65
+  |
+4 |     let dynamic_predicate = String::from("deleted_at IS NULL");
+  |         ----------------- binding `dynamic_predicate` declared here
+5 |     let _target =
+6 |         ConflictTarget::ColumnsWhere(vec!["email".to_string()], dynamic_predicate.as_str());
+  |                                                                 ^^^^^^^^^^^^^^^^^---------
+  |                                                                 |
+  |                                                                 borrowed value does not live long enough
+  |                                                                 this usage requires that `dynamic_predicate` is borrowed for `'static`
+7 | }
+  | - `dynamic_predicate` dropped here while still borrowed

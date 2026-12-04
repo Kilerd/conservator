@@ -162,7 +162,10 @@ let inserted = CreateUser { name: "Alice".into(), email: "alice@example.com".int
     .returning_entity_optional(&pool)
     .await?; // Ok(None) on conflict without aborting an active transaction
 
-// Partial unique index or constraint upsert (DO UPDATE requires explicit target)
+// Partial unique index or constraint upsert (DO UPDATE requires explicit target;
+// columns_where predicate must be &'static str; update_columns must be a subset of the
+// Creatable INSERT columns — validated with Error::InvalidQuery so EXCLUDED defaults/NULL
+// cannot silently overwrite existing data)
 let upserted = CreateUser { name: "Alice v2".into(), email: "alice@example.com".into() }
     .insert::<User>()
     .on_conflict_do_update(
@@ -172,7 +175,9 @@ let upserted = CreateUser { name: "Alice v2".into(), email: "alice@example.com".
     .returning_entity(&pool)
     .await?;
 
-// Batch insert (also supports .on_conflict_do_nothing / .on_conflict_do_update)
+// Batch insert (also supports .on_conflict_do_nothing / .on_conflict_do_update;
+// note: PostgreSQL rejects duplicate conflict keys within a single DO UPDATE batch with
+// SQLSTATE 21000 CARDINALITY_VIOLATION — deduplicate by conflict key first; DO NOTHING is unaffected)
 let ids = User::insert_many(vec![
     CreateUser { name: "Alice".into(), email: "alice@example.com".into() },
     CreateUser { name: "Bob".into(), email: "bob@example.com".into() },

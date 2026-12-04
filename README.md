@@ -266,6 +266,11 @@ let pks = User::insert_many(vec![
 .await?;  // Vec<i32>
 ```
 
+**Notes on `ON CONFLICT`:**
+- `ConflictTarget::columns_where` / `ConflictTarget::ColumnsWhere` only accept `&'static str` predicates so runtime strings cannot be interpolated into SQL.
+- Every column in `on_conflict_do_update`'s `update_columns` must be present in the `Creatable` `INSERT` column list (validated at build time with `Error::InvalidQuery`): in PostgreSQL, `EXCLUDED` evaluates omitted columns to their column default or `NULL`, which would silently overwrite existing data.
+- PostgreSQL rejects a single `INSERT ... ON CONFLICT DO UPDATE` statement that affects the same target row twice in one batch with SQLSTATE `21000` (`SqlState::CARDINALITY_VIOLATION` — *"cannot affect row a second time"*). Deduplicate input rows by the conflict key before calling `insert_many(...).on_conflict_do_update(...)` (`on_conflict_do_nothing` is unaffected).
+
 ### UPDATE
 
 #### Query Builder Style
