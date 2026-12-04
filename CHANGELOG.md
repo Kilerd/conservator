@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **`#[sql]` named parameter parser**: Replaced regex/string replacement with a single-pass lexical scanner that assigns deterministic parameter indices, reuses placeholders for repeated parameters, prevents prefix collisions (e.g., `:user` vs `:user_id`), handles parameters at the start of SQL strings, and ignores colons inside string literals, quoted identifiers, comments, dollar-quoted strings, array slices, and PostgreSQL `::` type casts.
-- **Formatting**: Fixed `rustfmt` diffs in `TextEnum` macro and integration test files so the CI Format check passes.
+- **Formatting & CI snapshots**: Fixed `rustfmt` diffs in `TextEnum` macro/test files and refreshed `trybuild` compile-fail `.stderr` snapshots for current stable `rustc` diagnostics.
 
 ## [0.2.0] - 2025-12-24
 

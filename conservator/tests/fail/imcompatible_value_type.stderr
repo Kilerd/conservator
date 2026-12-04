@@ -19,13 +19,9 @@ help: try using a conversion method
 error[E0599]: no method named `build` found for struct `UpdateBuilder<User, true>` in the current scope
   --> tests/fail/imcompatible_value_type.rs:18:10
    |
-16 |       let _result = User::update()
-   |  ___________________-
-17 | |         .set(User::COLUMNS.name, 123)
-18 | |         .build();
-   | |         -^^^^^ method not found in `UpdateBuilder<User, true>`
-   | |_________|
+16 |     let _result = User::update()
+17 |         .set(User::COLUMNS.name, 123)
+18 |         .build();
+   |          ^^^^^ method not found in `UpdateBuilder<User, true>`
    |
-   |
-   = note: the method was found for
-           - `UpdateBuilder<T, true, true>`
+   = note: the method was found for `UpdateBuilder<T, true, true>`
