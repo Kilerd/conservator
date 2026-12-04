@@ -1,22 +1,24 @@
-error[E0277]: the trait bound `Field<i32>: CompatibleField<Field<String>>` is not satisfied
- --> tests/fail/eq_col_type_mismatch.rs:6:25
+error[E0277]: the trait bound `conservator::Field<i32>: CompatibleField<conservator::Field<String>>` is not satisfied
+ --> tests/fail/eq_col_type_mismatch.rs:6:32
   |
 6 |     let _expr = user_id.eq_col(user_name);
-  |                         ^^^^^^ unsatisfied trait bound
+  |                         ------ ^^^^^^^^^ the trait `CompatibleField<conservator::Field<String>>` is not implemented for `conservator::Field<i32>`
+  |                         |
+  |                         required by a bound introduced by this call
   |
-  = help: the trait `CompatibleField<Field<String>>` is not implemented for `Field<i32>`
   = help: the following other types implement trait `CompatibleField<Other>`:
-            `Field<Option<T>>` implements `CompatibleField<&Field<T>>`
-            `Field<Option<T>>` implements `CompatibleField<Field<T>>`
-            `Field<T>` implements `CompatibleField<&Field<Option<T>>>`
-            `Field<T>` implements `CompatibleField<&Field<T>>`
-            `Field<T>` implements `CompatibleField<Field<Option<T>>>`
-            `Field<T>` implements `CompatibleField<Field<T>>`
-note: required by a bound in `Field::<T>::eq_col`
+            `conservator::Field<Option<T>>` implements `CompatibleField<&conservator::Field<T>>`
+            `conservator::Field<Option<T>>` implements `CompatibleField<conservator::Field<T>>`
+            `conservator::Field<T>` implements `CompatibleField<&conservator::Field<Option<T>>>`
+            `conservator::Field<T>` implements `CompatibleField<&conservator::Field<T>>`
+            `conservator::Field<T>` implements `CompatibleField<conservator::Field<Option<T>>>`
+            `conservator::Field<T>` implements `CompatibleField<conservator::Field<T>>`
+note: required by a bound in `conservator::Field::<T>::eq_col`
  --> src/field.rs
   |
+  | impl<T> Field<T> {
+...
   |     pub fn eq_col<R>(&self, other: R) -> Expression
-  |            ------ required by a bound in this associated function
   |     where
   |         Self: CompatibleField<R>,
   |               ^^^^^^^^^^^^^^^^^^ required by this bound in `Field::<T>::eq_col`

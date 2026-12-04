@@ -772,23 +772,50 @@ impl Expression {
         use_qualified: bool,
         primary_alias: Option<(&str, &str)>,
     ) -> (String, Vec<Value>, usize) {
-        let is_raw_or_nested = matches!(
-            &self,
-            Expression::Raw { .. } | Expression::And(_, _) | Expression::Or(_, _)
-        );
-        self.try_build_internal_with_context(start_param, use_qualified, primary_alias)
-            .unwrap_or_else(|err| {
-                if is_raw_or_nested && err.to_string().contains("raw SQL") {
+        match self {
+            Expression::Raw { sql, values } => {
+                let (rendered, next_param) =
+                    render_raw_sql_template(sql, values.len(), start_param).unwrap_or_else(|err| {
+                        panic!(
+                            "invalid raw SQL template in Expression::build(): {err}; \
+                             use try_build() to handle errors without panicking"
+                        )
+                    });
+                (format!("({})", rendered), values, next_param)
+            }
+            Expression::And(left, right) => {
+                let (left_sql, mut left_values, next_param) =
+                    left.build_internal_with_context(start_param, use_qualified, primary_alias);
+                let (right_sql, right_values, next_param) =
+                    right.build_internal_with_context(next_param, use_qualified, primary_alias);
+                left_values.extend(right_values);
+                (
+                    format!("({} AND {})", left_sql, right_sql),
+                    left_values,
+                    next_param,
+                )
+            }
+            Expression::Or(left, right) => {
+                let (left_sql, mut left_values, next_param) =
+                    left.build_internal_with_context(start_param, use_qualified, primary_alias);
+                let (right_sql, right_values, next_param) =
+                    right.build_internal_with_context(next_param, use_qualified, primary_alias);
+                left_values.extend(right_values);
+                (
+                    format!("({} OR {})", left_sql, right_sql),
+                    left_values,
+                    next_param,
+                )
+            }
+            other => other
+                .try_build_internal_with_context(start_param, use_qualified, primary_alias)
+                .unwrap_or_else(|err| {
                     panic!(
-                        "invalid raw SQL template in Expression::build(): {err}; \
+                        "invalid expression in Expression::build(): {err}; \
                          use try_build() to handle errors without panicking"
                     )
-                }
-                panic!(
-                    "invalid expression in Expression::build(): {err}; \
-                     use try_build() to handle errors without panicking"
-                )
-            })
+                }),
+        }
     }
 
     /// 生成带表名前缀的 SQL（用于 JOIN 场景）
