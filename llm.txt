@@ -151,7 +151,7 @@ fn scoped<D: OwnedDomain + SoftDeleteDomain>(owner: D::Owner) -> SelectBuilder<D
         .filter(D::SOFT_DELETE_COLUMN.is_null())       // Field<Option<D::DeletedAt>>
 }
 
-// Instance accessor: check the owner of a row before insert / save
+// Instance accessor: owner of the value in memory. Guards a plain insert only, NOT save()/upsert.
 fn belongs_to<D: OwnedDomain>(row: &D, current: &D::Owner) -> bool where D::Owner: PartialEq {
     row.owner() == current                             // &D::Owner
 }
@@ -160,8 +160,12 @@ At most one `owner` and one `soft_delete` field per entity (not the same field; 
 primary key, `soft_delete` may not). Entities without the attribute don't implement the trait, so
 misuse is a compile error. Keep the owner column NOT NULL: `OWNER_COLUMN.eq(None)` matches no row.
 Nothing is filtered automatically: `find_by_pk` / `fetch_one_by_pk` / `fetch_all` / `delete_by_pk` /
-`save` don't add these filters, and `save()` writes the owner and soft-delete columns back too (it can
-move a row to another owner or undo a soft delete), so check `row.owner()` before writing.
+`save` don't add these filters. `row.owner()` is not a guard for `save()` or upserts: `save()` updates
+by primary key only (a value with another owner's id and your owner overwrites that row and moves it
+to you; it also writes deleted_at back), and `on_conflict_do_update` has no owner condition. In scoped
+code never `save()` values with an untrusted primary key; update with
+`D::update().set(..).filter(D::OWNER_COLUMN.eq(current) & pk.eq(id))` and require 1 affected row, or
+`select().filter(owner & pk).for_update()` in the same transaction first.
 
 ### 3. Query Builder Pattern
 ```rust

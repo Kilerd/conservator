@@ -140,9 +140,20 @@ pub trait Domain: Selectable {
 /// - It only exposes the column and the value; nothing is filtered automatically. The derived
 ///   [`Domain::find_by_pk`], [`Domain::fetch_one_by_pk`], [`Domain::fetch_all`],
 ///   [`Domain::delete_by_pk`] and [`Domain::save`] ignore the owner.
-/// - [`Domain::save`] writes every non-primary-key column back, the owner column included, so it
-///   can move a row to another owner (and `D::update().set(D::OWNER_COLUMN, ..)` can too). Check
-///   [`Self::owner`] against the current owner before writing.
+/// - [`Self::owner`] is the owner of the value in memory, not of the row that already has the same
+///   primary key (or unique key) in the database. Checking it against the current owner guards a
+///   plain `insert` (a key conflict fails with a unique violation instead of overwriting), but not
+///   writes that match an existing row by key:
+///   - [`Domain::save`] runs `UPDATE .. SET <every non-primary-key column> WHERE <pk> = $n`, with
+///     no owner condition. A value with another owner's primary key and the current owner passes
+///     the check and overwrites that row, moving it to the current owner. Do not call `save()` on
+///     values whose primary key comes from untrusted input.
+///   - `on_conflict_do_update` has no owner condition either, so do not use it for owner-scoped
+///     upserts, unless the conflict target includes the owner column (a unique index on
+///     `(owner, ..)`), so that a conflict with another owner's row fails instead of updating it.
+///   - Update through `D::update().set(..).filter(D::OWNER_COLUMN.eq(current) & <pk filter>)` and
+///     check that exactly one row was affected (see the example), or first lock the row in the
+///     same transaction with an owner-scoped `select().for_update()`.
 /// - Keep the owner column `NOT NULL`. If the field is an `Option<T>`, `OWNER_COLUMN.eq(None)`
 ///   renders `"owner" = $1` with a `NULL` parameter, which matches no row: rows without an owner
 ///   are invisible to owner-scoped queries, not shared between owners.
@@ -152,7 +163,8 @@ pub trait Domain: Selectable {
 /// ```
 /// use chrono::{DateTime, Utc};
 /// use conservator::{
-///     Creatable, Domain, Error, InsertBuilder, OwnedDomain, SelectBuilder, SoftDeleteDomain,
+///     Creatable, Domain, Error, Field, InsertBuilder, OwnedDomain, SelectBuilder,
+///     SoftDeleteDomain, SqlResult,
 /// };
 /// use uuid::Uuid;
 ///
@@ -188,7 +200,9 @@ pub trait Domain: Selectable {
 /// );
 /// assert_eq!(query.values.len(), 2);
 ///
-/// /// Insert `row` only if it belongs to the current owner.
+/// /// Plain insert of `row`, only if it belongs to the current owner. A primary-key conflict
+/// /// fails with a unique violation, so this cannot overwrite another owner's row. (Use your own
+/// /// authorization error type instead of `Error::InvalidQuery`.)
 /// fn insert_owned<D>(current: &D::Owner, row: D) -> Result<InsertBuilder<D, D>, Error>
 /// where
 ///     D: OwnedDomain + Creatable,
@@ -207,6 +221,26 @@ pub trait Domain: Selectable {
 ///
 /// let foreign = Order { id: 2, tenant_id: Uuid::new_v4(), deleted_at: None, total_cents: 100 };
 /// assert!(insert_owned(&current_tenant, foreign).is_err());
+///
+/// /// Updates match by key, so put the owner into the filter instead of checking `owner()`:
+/// /// another owner's `id` then affects 0 rows. Run it with `.execute(&tx).await?` and treat
+/// /// anything but 1 affected row as "not found".
+/// fn soft_delete_owned<D>(current: D::Owner, id: D::PrimaryKey, at: D::DeletedAt) -> SqlResult
+/// where
+///     D: OwnedDomain + SoftDeleteDomain,
+/// {
+///     let pk: Field<D::PrimaryKey> = Field::new(D::PK_FIELD_NAME, D::TABLE_NAME, true);
+///     D::update()
+///         .set(D::SOFT_DELETE_COLUMN, Some(at))
+///         .filter(D::OWNER_COLUMN.eq(current) & pk.eq(id))
+///         .build()
+/// }
+///
+/// let update = soft_delete_owned::<Order>(current_tenant, 1, Utc::now());
+/// assert_eq!(
+///     update.sql,
+///     "UPDATE orders SET \"deleted_at\" = $1 WHERE (\"tenant_id\" = $2 AND \"id\" = $3)"
+/// );
 /// ```
 pub trait OwnedDomain: Domain {
     /// Rust type of the owner column (the type of the `#[domain(owner)]` field).
@@ -215,7 +249,10 @@ pub trait OwnedDomain: Domain {
     /// The owner column, equal to the matching field of the inherent `Entity::COLUMNS`.
     const OWNER_COLUMN: Field<Self::Owner>;
 
-    /// The owner of this row: the value of the `#[domain(owner)]` field.
+    /// The owner of this value: the `#[domain(owner)]` field as held in memory.
+    ///
+    /// It says nothing about the row with the same primary key in the database, so it guards a
+    /// plain insert but not `save()` or upserts (see the trait documentation).
     fn owner(&self) -> &Self::Owner;
 }
 
