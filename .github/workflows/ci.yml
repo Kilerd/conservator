@@ -32,16 +32,16 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Run cargo check
-        run: cargo check --all-targets
+        run: cargo check --locked --all-targets
 
       - name: Run cargo check (tls-rustls / aws-lc-rs)
-        run: cargo check -p conservator --all-targets --features tls-rustls
+        run: cargo check --locked -p conservator --all-targets --features tls-rustls
 
       - name: Run cargo check (tls-rustls-ring / ring)
-        run: cargo check -p conservator --all-targets --features tls-rustls-ring
+        run: cargo check --locked -p conservator --all-targets --features tls-rustls-ring
 
       - name: Run cargo check (all features)
-        run: cargo check --all-targets --all-features
+        run: cargo check --locked --all-targets --all-features
 
       - name: Check compatibility with latest deadpool-postgres 0.14.x
         run: |
@@ -74,16 +74,16 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run clippy (tls-rustls / aws-lc-rs)
-        run: cargo clippy -p conservator --all-targets --features tls-rustls -- -D warnings
+        run: cargo clippy --locked -p conservator --all-targets --features tls-rustls -- -D warnings
 
       - name: Run clippy (tls-rustls-ring / ring)
-        run: cargo clippy -p conservator --all-targets --features tls-rustls-ring -- -D warnings
+        run: cargo clippy --locked -p conservator --all-targets --features tls-rustls-ring -- -D warnings
 
       - name: Run clippy (all features)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   fmt:
     name: Format
@@ -121,28 +121,28 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Run unit tests
-        run: cargo test --lib --all
+        run: cargo test --locked --lib --all
 
       - name: Run unit tests (tls-rustls / aws-lc-rs)
-        run: cargo test -p conservator --lib --features tls-rustls
+        run: cargo test --locked -p conservator --lib --features tls-rustls
 
       - name: Run unit tests (tls-rustls-ring / ring)
-        run: cargo test -p conservator --lib --features tls-rustls-ring
+        run: cargo test --locked -p conservator --lib --features tls-rustls-ring
 
       - name: Run unit tests (all features)
-        run: cargo test --lib --all --all-features
+        run: cargo test --locked --lib --all --all-features
 
       - name: Run doc tests
-        run: cargo test --doc --all
+        run: cargo test --locked --doc --all
 
       - name: Run doc tests (tls-rustls / aws-lc-rs)
-        run: cargo test -p conservator --doc --features tls-rustls
+        run: cargo test --locked -p conservator --doc --features tls-rustls
 
       - name: Run doc tests (tls-rustls-ring / ring)
-        run: cargo test -p conservator --doc --features tls-rustls-ring
+        run: cargo test --locked -p conservator --doc --features tls-rustls-ring
 
       - name: Run doc tests (all features)
-        run: cargo test --doc --all --all-features
+        run: cargo test --locked --doc --all --all-features
 
   integration:
     name: Integration Tests
@@ -169,16 +169,16 @@ jobs:
         run: docker info
 
       - name: Run integration tests
-        run: cargo test --test integration -- --test-threads=20
+        run: cargo test --locked --test integration -- --test-threads=20
 
       - name: Run TLS integration tests (tls-rustls / aws-lc-rs)
-        run: cargo test -p conservator --test integration --features tls-rustls -- tls --test-threads=20
+        run: cargo test --locked -p conservator --test integration --features tls-rustls -- tls --test-threads=20
 
       - name: Run TLS integration tests (tls-rustls-ring / ring)
-        run: cargo test -p conservator --test integration --features tls-rustls-ring -- tls --test-threads=20
+        run: cargo test --locked -p conservator --test integration --features tls-rustls-ring -- tls --test-threads=20
 
       - name: Run integration tests (all features — tls-rustls + tls-rustls-ring)
-        run: cargo test --test integration --all-features -- --test-threads=20
+        run: cargo test --locked --test integration --all-features -- --test-threads=20
 
   trybuild:
     name: Compile Tests
@@ -202,7 +202,7 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Run trybuild tests
-        run: cargo test --package conservator --test '*' -- --skip integration
+        run: cargo test --locked --package conservator --test '*' -- --skip integration
 
   msrv:
     name: MSRV Check
@@ -226,16 +226,16 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Check with MSRV
-        run: cargo check --all-targets
+        run: cargo check --locked --all-targets
 
       - name: Check with MSRV (tls-rustls / aws-lc-rs)
-        run: cargo check -p conservator --all-targets --features tls-rustls
+        run: cargo check --locked -p conservator --all-targets --features tls-rustls
 
       - name: Check with MSRV (tls-rustls-ring / ring)
-        run: cargo check -p conservator --all-targets --features tls-rustls-ring
+        run: cargo check --locked -p conservator --all-targets --features tls-rustls-ring
 
       - name: Check with MSRV (all features)
-        run: cargo check --all-targets --all-features
+        run: cargo check --locked --all-targets --all-features
 
       - name: Check MSRV compatibility with latest deadpool-postgres 0.14.x
         run: |

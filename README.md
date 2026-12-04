@@ -44,10 +44,10 @@ TLS support is opt-in via the `tls-rustls` feature (powered by `rustls` + `tokio
 
 ```toml
 [dependencies]
-# Default TLS backend uses rustls + aws-lc-rs (requires a C compiler on Linux/macOS; NASM on Windows)
+# Default TLS backend: rustls + aws-lc-rs (compiles AWS-LC, so a C compiler is required; see the NASM note below)
 conservator = { version = "0.2", features = ["tls-rustls"] }
 
-# Alternative: rustls + ring (for Windows without NASM or minimal cross-compilation environments)
+# Alternative: rustls + ring (when building AWS-LC is not an option, or for a lighter build)
 # conservator = { version = "0.2", features = ["tls-rustls-ring"] }
 ```
 
@@ -85,11 +85,15 @@ Notes:
 - `sslnegotiation=postgres` and `sslnegotiation=direct` are accepted (`direct` falls back to standard PostgreSQL `SSLRequest` negotiation without weakening TLS verification, and requires `require`, `verify-ca`, or `verify-full`, matching `libpq`); other values or weak `sslmode` combinations return `Error::UrlParse`.
 - `channel_binding=disable|prefer|require` is mapped to `deadpool_postgres::Config::channel_binding` (and explicitly forwarded into `tokio_postgres::Config` alongside `target_session_attrs` and `load_balance_hosts`).
 - Common `libpq` query parameters are mapped directly to `deadpool-postgres` / `tokio-postgres`: `application_name`, `fallback_application_name`, `options`, `connect_timeout`, `tcp_user_timeout`, `keepalives`, `keepalives_idle`, `keepalives_interval`, `keepalives_count` / `keepalives_retries`, `target_session_attrs` (`any`, `read-write`, `read-only`), `load_balance_hosts` (`disable`, `random`), `hostaddr`, query overrides for `user`/`password`/`dbname`/`port`, `gssencmode=disable`, and `sslsni=1`. IPv6 literal hosts (`[::1]`) are unwrapped automatically for `tokio-postgres`.
+- As in `libpq`, `fallback_application_name` is used whenever `application_name` is absent or empty, regardless of parameter order, and a URL with `hostaddr` but no host in the authority (`postgres:///db?hostaddr=10.0.0.5`) connects to that address without SNI; `sslmode=verify-full` (including the default from `sslrootcert=system`) is rejected there, because there is no host name to verify.
+- The host is percent-decoded too, so a Unix socket directory can be given as `postgresql://%2Fvar%2Frun%2Fpostgresql/db`. PostgreSQL never offers TLS on Unix sockets, so use `sslmode=disable` or `prefer` (or omit it) there: `require` and `verify-*` fail to connect. This is stricter than `libpq`, which ignores `sslmode` for sockets.
+- Every query parameter must have the form `key=value`: a bare key such as `?user` returns `Error::UrlParse` instead of clearing the value. Values may themselves contain `=` (e.g. `options=-c%20search_path%3Dapp`), and empty segments (`&&`, a trailing `&`) are ignored.
 - Percent-encoded `user`, `password`, `dbname`, and query parameter keys/values are decoded per RFC 3986 (`+` is preserved literally; encode literal `%` as `%25`; malformed `%` escapes, NUL bytes, or invalid UTF-8 return `Error::UrlParse` without leaking credential values).
-- **Crypto provider & build requirements (`tls-rustls` vs `tls-rustls-ring`)**: `tls-rustls` defaults to `aws-lc-rs` (requires a C compiler on Linux/macOS and NASM on Windows when prebuilt objects are unavailable). Use `tls-rustls-ring` to select `ring` instead (for Windows without NASM or minimal cross-compile environments). When both `tls-rustls` and `tls-rustls-ring` are enabled simultaneously, `conservator` prefers `aws-lc-rs` and always constructs `rustls::ClientConfig` via `builder_with_provider(...)` so having both providers in the dependency graph never panics.
+- **Crypto provider & build requirements (`tls-rustls` vs `tls-rustls-ring`)**: `tls-rustls` uses `aws-lc-rs`, which compiles AWS-LC from C sources, so a C compiler is required (GCC/Clang on Linux/macOS, MSVC on Windows). On Windows x86-64, prebuilt NASM objects are used automatically; NASM itself is only needed on 32-bit x86 Windows or when `AWS_LC_SYS_PREBUILT_NASM=0` is set. Use `tls-rustls-ring` to select `ring` instead when building AWS-LC is not an option (for example 32-bit Windows without NASM, or a constrained cross-compilation toolchain) or for a lighter build. When both `tls-rustls` and `tls-rustls-ring` are enabled, `conservator` uses `aws-lc-rs`.
+- **Process-default `CryptoProvider`**: `conservator` builds every `rustls::ClientConfig` with `builder_with_provider(...)`, so its own connectors never rely on rustls' process-default provider and cannot panic for lack of one. As a library it deliberately does not install a process default. If the final binary enables both rustls providers (`ring` and `aws_lc_rs`, e.g. both `conservator` TLS features, or `tls-rustls-ring` next to another dependency that uses rustls' default features), rustls cannot pick a default, and other crates that call `ClientConfig::builder()` or `CryptoProvider::get_default()` panic at runtime unless the application installs one at startup, for example `rustls::crypto::aws_lc_rs::default_provider().install_default()`.
 - **MSRV note for `tls-rustls` / `tls-rustls-ring`**: Enabling either TLS feature pulls in `tokio-postgres-rustls` `0.14` → `sha2` `0.11`, whose newer `0.11.x` patch releases require Rust 1.88. Downstream workspaces using Cargo `resolver = "2"` on Rust 1.85–1.87 should switch to `resolver = "3"` (or `incompatible-rust-versions = "fallback"`) or pin `sha2 = "=0.11.0"` (`cargo update -p sha2 --precise 0.11.0`).
-- Query parameter names are strictly lowercase and fail closed (matching `libpq`): uppercase/mixed-case variants (e.g. `SSLMODE`, `sslMode`), valid-in-`libpq` but unsupported parameters (e.g. `sslcert`, `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`, `host`, `passfile`, `service`), and unrecognized query parameters all return distinct `Error::UrlParse` errors rather than being silently ignored; use `PooledConnection::from_config` / `from_config_with_tls` for unsupported options.
-- For client certificates (mTLS) or advanced `rustls` settings, pass a custom connector via `PooledConnection::from_url_with_tls(url, tls)` or `PooledConnection::from_config_with_tls(config, tls)`. When constructing a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider(...)` so applications with multiple crypto providers in their dependency graph do not panic.
+- Query parameter names are strictly lowercase and fail closed (matching `libpq`): uppercase/mixed-case variants (e.g. `SSLMODE`, `sslMode`), valid-in-`libpq` but unsupported parameters (e.g. `sslcert`, `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`, `host`, `passfile`, `service`, `ssl`, `min_protocol_version`, `max_protocol_version`), and unrecognized query parameters all return distinct `Error::UrlParse` errors rather than being silently ignored; use `PooledConnection::from_config` / `from_config_with_tls` for unsupported options.
+- For client certificates (mTLS) or advanced `rustls` settings, pass a custom connector via `PooledConnection::from_url_with_tls(url, tls)` or `PooledConnection::from_config_with_tls(config, tls)`. When constructing a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider(...)` so it does not depend on the process-default provider (see above).
 
 #### Prepared Statement Caching
 
@@ -256,6 +260,9 @@ How column references resolve once a query has a JOIN or an `.alias()`:
 - A field qualified with `.aliased("x")` always renders as `"x"."col"`.
 - An unaliased field of a table that appears **once** in `FROM`/`JOIN` uses that entry's alias (`.alias(...)`, `join_as(...)`, or an inline alias such as `.join("users u", ...)`), or the table name if the entry has no alias.
 - An unaliased field of a table that appears **more than once** (a self-join, or the same table joined twice) is ambiguous: `try_build()` and the execution methods return `Error::InvalidQuery`. Qualify every column of that table with `.aliased(...)`, giving the primary table an `.alias(...)` if needed. Inline aliases are rejected for such a table; use `join_as(...)`.
+- Tables are compared by name and, when both sides are schema-qualified, by schema: `app.users` and `audit.users` are different tables, while an unqualified `users` may be either.
+- Only the inline alias forms `table alias` and `table AS alias` are recognized. For anything else (`projects * p`, `projects AS p (a, b)`, a subquery), use `join_as(...)` and qualify the columns with `.aliased(...)`.
+- An inline alias follows SQL identifier folding: `.join("projects P", ...)` is referenced as `p`. Every `.aliased(...)` name and `for_update_of` / `lock_of` target must match a table or alias in `FROM`/`JOIN` exactly, otherwise `try_build()` returns `Error::InvalidQuery`.
 
 Other things to keep in mind:
 
@@ -657,7 +664,15 @@ let migrator = Migrator::from_path("./migrations")?;
 migrator.run(&mut conn).await?;
 ```
 
-Each migration runs in its own transaction and is recorded in `_conservator_migrations` with the SHA-256 of its SQL; a later run fails with `MigrateError::ChecksumMismatch` if an applied file was edited. By default `run` holds a session-level advisory lock (`pg_advisory_lock`) for the whole run, so several instances starting at once apply each migration exactly once.
+Each migration runs in its own transaction and is recorded in `_conservator_migrations` with the SHA-256 of its SQL; a later run fails with `MigrateError::ChecksumMismatch` if an applied file was edited. A run is not atomic as a whole: when a migration fails it is rolled back and the run stops, but the migrations before it stay committed. Migration SQL must not contain `BEGIN` / `COMMIT`. `from_path` rejects two files with the same version (`MigrateError::InvalidFilename`).
+
+By default `run` holds a session-level advisory lock (`pg_advisory_lock`) for the whole run, so several instances starting at once apply each migration exactly once, one runner after the other. With `set_use_xact_advisory_lock(true)` the lock (`pg_advisory_xact_lock`) covers one transaction at a time instead:
+
+- concurrent runners share the work, and each `MigrateReport` lists only what that runner applied; once `run` returns `Ok`, every migration is committed;
+- the dirty-state and missing-source checks run only in the first transaction, so during a rolling deploy an instance with an older migration set may not notice versions a newer instance applies meanwhile;
+- a `COMMIT` inside migration SQL would also release the lock early.
+
+Both modes use the same lock key, so runners in different modes still exclude each other.
 
 ### Embedding migrations in the binary
 
@@ -671,7 +686,14 @@ migrator.run(&mut conn).await?;
 
 - File selection matches `Migrator::from_path` (`<VERSION>_<DESCRIPTION>.sql`, sorted by version; other files, names without `_`, and `*.down.*` files are skipped), and the SHA-256 of each file is computed at compile time. Checksums are identical to the ones `from_path` records, so switching an existing database from `from_path` to `embed_migrations!` keeps validating.
 - A missing directory, a version that is not an `i64`, or two files with the same version are compile errors.
-- Editing an embedded file triggers a rebuild, but adding or removing a file does not. Add a `build.rs` containing `println!("cargo:rerun-if-changed=migrations");` so new migrations are picked up.
+- Editing an embedded file triggers a rebuild, but adding or removing a file does not: without a build script, adding a migration and running `cargo build` / `cargo run` **silently keeps using the previously embedded set** (clean builds in CI or Docker are not affected). Stable proc macros cannot track a directory (`proc_macro::tracked_path` is nightly-only), so, as with sqlx and diesel, add a `build.rs` next to `Cargo.toml`:
+
+  ```rust
+  // build.rs
+  fn main() {
+      println!("cargo:rerun-if-changed=migrations");
+  }
+  ```
 
 ## Using with PgBouncer (transaction pooling)
 
@@ -692,7 +714,7 @@ let pool = PooledConnection::from_url("postgres://app:secret@pgbouncer:6432/app"
 let worker_pool = pool.clone();
 ```
 
-**Migrations.** The default session-level migration lock is taken and released by separate statements, which PgBouncer may send to different server connections, leaking the lock. Either switch the migrator to transaction-scoped locks (`pg_advisory_xact_lock`, released by each migration transaction's `COMMIT` / `ROLLBACK`):
+**Migrations.** The default session-level migration lock is taken and released by separate statements, which PgBouncer may send to different server connections, leaking the lock. (See [Native Migration System](#native-migration-system) for how the two lock modes differ over a whole run.) Either switch the migrator to transaction-scoped locks (`pg_advisory_xact_lock`, released by each migration transaction's `COMMIT` / `ROLLBACK`):
 
 ```rust
 let mut migrator = conservator::embed_migrations!("migrations");
