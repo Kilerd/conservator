@@ -1312,9 +1312,9 @@ mod tests {
     fn test_lock_of_case_sensitivity_and_build_empty_of_behavior() {
         // Explicit `lock_of` is case-sensitive (emitted as quoted identifier):
         // LEFT JOIN "Projects" makes "Projects" nullable, NOT "projects".
-        let join_on = Expression::comparison(id_field(), Operator::Eq, Value::new(1));
+        let join_on = || Expression::comparison(id_field(), Operator::Eq, Value::new(1));
         let err_exact_case = SelectBuilder::<TestUser>::new()
-            .left_join("\"Projects\"", join_on.clone())
+            .left_join("\"Projects\"", join_on())
             .for_update_of(["Projects"])
             .try_build()
             .unwrap_err();
@@ -1322,7 +1322,7 @@ mod tests {
 
         // Quoted table with dots on nullable side of LEFT JOIN is also caught
         let err_dotted = SelectBuilder::<TestUser>::new()
-            .left_join("\"my schema\".\"my.projects\"", join_on.clone())
+            .left_join("\"my schema\".\"my.projects\"", join_on())
             .for_update_of(["my.projects"])
             .try_build()
             .unwrap_err();
@@ -1348,7 +1348,7 @@ mod tests {
         }
 
         let ok_distinct_case = SelectBuilder::<QuotedJobs>::new()
-            .left_join("jobs", join_on)
+            .left_join("jobs", join_on())
             .for_update_of(["Jobs"])
             .try_build()
             .unwrap();
