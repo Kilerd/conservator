@@ -232,9 +232,10 @@ let pk = CreateUser { name: "test".into(), email: "a@b.com".into() }
     .returning_pk(&pool)
     .await?;
 
-// Single insert - returning entity
+// Single insert - returning entity (with optional per-column SQL expressions via set_raw)
 let user = CreateUser { name: "test".into(), email: "a@b.com".into() }
     .insert::<User>()
+    .set_raw(User::COLUMNS.created_at, "now()", vec![])
     .returning_entity(&pool)
     .await?;
 
@@ -276,16 +277,18 @@ let pks = User::insert_many(vec![
 #### Query Builder Style
 
 ```rust
-// Type-safe update - must have both SET and FILTER
-let rows = User::update()
+// Type-safe update - supports .set(), optional .set_if_some(), raw SQL .set_raw(),
+// and .execute() / .returning_optional() / .returning_all()
+let updated = User::update()
     .set(User::COLUMNS.name, "new_name".to_string())
-    .set(User::COLUMNS.email, "new@email.com".to_string())
+    .set_if_some(User::COLUMNS.email, maybe_email)
+    .set_raw(User::COLUMNS.updated_at, "now()", vec![])
     .filter(User::COLUMNS.id.eq(1))
-    .execute(&pool)
+    .returning_optional(&pool)
     .await?;
 ```
 
-**Note:** `UpdateBuilder` uses type-state pattern to ensure you must call both `.set()` and `.filter()` before `.execute()`.
+**Note:** `UpdateBuilder` uses type-state pattern to ensure you must call both `.set()` (or `.set_raw()`) and `.filter()` before `.execute()` / `.returning_*()`. `.set_if_some()` preserves the current `SET` typestate for ergonomic optional PATCH updates.
 
 #### Active Record Style
 
@@ -300,10 +303,10 @@ user.update(&pool).await?;  // Updates all non-PK fields
 ### DELETE
 
 ```rust
-// Type-safe delete - must have FILTER
-let rows = User::delete()
+// Type-safe delete - must have FILTER; supports .execute(), .returning_optional(), .returning_all()
+let deleted = User::delete()
     .filter(User::COLUMNS.id.eq(1))
-    .execute(&pool)
+    .returning_optional(&pool)
     .await?;
 ```
 
@@ -361,12 +364,31 @@ User::COLUMNS.id.gte(10)         // id >= $1
 User::COLUMNS.id.lt(100)         // id < $1
 User::COLUMNS.id.lte(100)        // id <= $1
 
-// String operations
-User::COLUMNS.name.like("John%") // name LIKE $1
+// String operations (on Field<String> and Field<Option<String>>)
+User::COLUMNS.name.like("John%")                         // "name" LIKE $1
+User::COLUMNS.name.ilike("john%")                        // "name" ILIKE $1
+User::COLUMNS.name.ilike_escaped(r"%100\%\_%", '\\')     // "name" ILIKE $1 ESCAPE $2
+User::COLUMNS.name.ilike_contains("100%_real")           // escapes %, _, \ automatically
 
-// Range operations
-User::COLUMNS.id.between(1, 100) // id BETWEEN $1 AND $2
-User::COLUMNS.id.in_list(vec![1, 2, 3]) // id IN ($1, $2, $3)
+// Range & set operations
+User::COLUMNS.id.between(1, 100)                         // "id" BETWEEN $1 AND $2
+User::COLUMNS.id.in_list(vec![1, 2, 3])                  // "id" IN ($1, $2, $3) (empty vec -> FALSE)
+User::COLUMNS.id.eq_any(vec![1, 2, 3])                   // "id" = ANY($1) (single array param)
+
+// Composite tuple cursor comparisons (keyset pagination)
+use conservator::{Expression, IntoValue, tuple2};
+tuple2(User::COLUMNS.created_at, User::COLUMNS.id).lt((last_ts, last_id))
+// ("created_at", "id") < ($1, $2)
+
+// Parameterized raw SQL predicates (EXISTS subqueries, JSONB operators; auto-renumbered & parenthesized)
+Expression::raw(
+    "\"spec\"->>'archived' IS DISTINCT FROM {}",
+    vec!["true".to_string().into_value()],
+)
+
+// Count & existence checks on SelectBuilder
+let total: i64 = User::select().filter(User::COLUMNS.active.eq(true)).count(&pool).await?;
+let any: bool = User::select().filter(User::COLUMNS.active.eq(true)).exists(&pool).await?;
 
 // NULL checks (only for Option<T> fields)
 User::COLUMNS.deleted_at.is_null()     // deleted_at IS NULL

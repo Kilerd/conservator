@@ -641,6 +641,113 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
         Ok((limit, offset))
     }
 
+    fn try_build_inner(
+        self,
+        lock_sql: Option<String>,
+        limit: Option<i64>,
+        offset: Option<i64>,
+    ) -> Result<SqlResult, crate::Error> {
+        let mut sql_parts = Vec::new();
+        let mut all_values: Vec<Value> = Vec::new();
+        let mut param_idx = 1usize;
+
+        // SELECT 子句 - 使用 Returning 的列名
+        let columns = Returning::COLUMN_NAMES
+            .iter()
+            .map(|name| format!("\"{}\"", name))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let distinct_clause = match &self.distinct {
+            DistinctMode::None => String::new(),
+            DistinctMode::All => "DISTINCT ".to_string(),
+            DistinctMode::On(fields) => {
+                let field_names = fields
+                    .iter()
+                    .map(|f| f.quoted_name())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("DISTINCT ON ({}) ", field_names)
+            }
+        };
+
+        sql_parts.push(format!(
+            "SELECT {}{} FROM {}",
+            distinct_clause,
+            columns,
+            T::TABLE_NAME
+        ));
+
+        // JOIN 子句
+        for join in self.joins {
+            let (on_sql, on_values, next_idx) = join.on.try_build_with_offset(param_idx)?;
+            sql_parts.push(format!(
+                "{} {} ON {}",
+                join.join_type.to_sql(),
+                join.table,
+                on_sql
+            ));
+            all_values.extend(on_values);
+            param_idx = next_idx;
+        }
+
+        // WHERE 子句
+        if let Some(expr) = self.filter_expr {
+            let (where_sql, where_values, next_idx) = expr.try_build_with_offset(param_idx)?;
+            sql_parts.push(format!("WHERE {}", where_sql));
+            all_values.extend(where_values);
+            param_idx = next_idx;
+        }
+
+        // GROUP BY 子句
+        if !self.group_by.is_empty() {
+            let group_by_cols = self
+                .group_by
+                .iter()
+                .map(|f| f.quoted_name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            sql_parts.push(format!("GROUP BY {}", group_by_cols));
+        }
+
+        // ORDER BY 子句
+        if !self.order_by.is_empty() {
+            let order_by_cols = self
+                .order_by
+                .iter()
+                .map(|expr| expr.to_sql())
+                .collect::<Vec<_>>()
+                .join(", ");
+            sql_parts.push(format!("ORDER BY {}", order_by_cols));
+        }
+
+        // LIMIT 子句（使用绑定参数，避免不同分页参数产生多条预编译语句）
+        if let Some(limit) = limit {
+            sql_parts.push(format!("LIMIT ${}", param_idx));
+            all_values.push(Value::new(limit));
+            param_idx += 1;
+        }
+
+        // OFFSET 子句（使用绑定参数，避免不同分页参数产生多条预编译语句）
+        if let Some(offset) = offset {
+            sql_parts.push(format!("OFFSET ${}", param_idx));
+            all_values.push(Value::new(offset));
+            param_idx += 1;
+        }
+
+        // Row-level locking clause (PostgreSQL places FOR ... after LIMIT/OFFSET)
+        if let Some(lock_clause) = lock_sql {
+            sql_parts.push(lock_clause);
+        }
+
+        let _ = param_idx; // 消除未使用警告
+
+        Ok(SqlResult {
+            sql: sql_parts.join(" "),
+            values: all_values,
+        })
+    }
+
     fn build_inner(
         self,
         lock_sql: Option<String>,
@@ -748,12 +855,140 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
         }
     }
 
+    fn try_build_count(self) -> Result<SqlResult, crate::Error> {
+        let mut all_values: Vec<Value> = Vec::new();
+        let mut param_idx = 1usize;
+        let needs_subquery =
+            !matches!(self.distinct, DistinctMode::None) || !self.group_by.is_empty();
+
+        let mut clause_parts = Vec::new();
+        for join in self.joins {
+            let (on_sql, on_values, next_idx) = join.on.try_build_with_offset(param_idx)?;
+            clause_parts.push(format!(
+                "{} {} ON {}",
+                join.join_type.to_sql(),
+                join.table,
+                on_sql
+            ));
+            all_values.extend(on_values);
+            param_idx = next_idx;
+        }
+
+        if let Some(expr) = self.filter_expr {
+            let (where_sql, where_values, next_idx) = expr.try_build_with_offset(param_idx)?;
+            clause_parts.push(format!("WHERE {}", where_sql));
+            all_values.extend(where_values);
+            param_idx = next_idx;
+        }
+
+        if !self.group_by.is_empty() {
+            let group_by_cols = self
+                .group_by
+                .iter()
+                .map(|f| f.quoted_name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            clause_parts.push(format!("GROUP BY {}", group_by_cols));
+        }
+
+        let _ = param_idx;
+
+        let tail = if clause_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", clause_parts.join(" "))
+        };
+
+        let sql = if needs_subquery {
+            let columns = Returning::COLUMN_NAMES
+                .iter()
+                .map(|name| format!("\"{}\"", name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let distinct_clause = match &self.distinct {
+                DistinctMode::None => String::new(),
+                DistinctMode::All => "DISTINCT ".to_string(),
+                DistinctMode::On(fields) => {
+                    let field_names = fields
+                        .iter()
+                        .map(|f| f.quoted_name())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("DISTINCT ON ({}) ", field_names)
+                }
+            };
+            format!(
+                "SELECT COUNT(*) FROM (SELECT {}{} FROM {}{}) AS \"_conservator_count\"",
+                distinct_clause,
+                columns,
+                T::TABLE_NAME,
+                tail
+            )
+        } else {
+            format!("SELECT COUNT(*) FROM {}{}", T::TABLE_NAME, tail)
+        };
+
+        Ok(SqlResult {
+            sql,
+            values: all_values,
+        })
+    }
+
+    fn try_build_exists(self) -> Result<SqlResult, crate::Error> {
+        let mut all_values: Vec<Value> = Vec::new();
+        let mut param_idx = 1usize;
+        let mut clause_parts = Vec::new();
+
+        for join in self.joins {
+            let (on_sql, on_values, next_idx) = join.on.try_build_with_offset(param_idx)?;
+            clause_parts.push(format!(
+                "{} {} ON {}",
+                join.join_type.to_sql(),
+                join.table,
+                on_sql
+            ));
+            all_values.extend(on_values);
+            param_idx = next_idx;
+        }
+
+        if let Some(expr) = self.filter_expr {
+            let (where_sql, where_values, next_idx) = expr.try_build_with_offset(param_idx)?;
+            clause_parts.push(format!("WHERE {}", where_sql));
+            all_values.extend(where_values);
+            param_idx = next_idx;
+        }
+
+        if !self.group_by.is_empty() {
+            let group_by_cols = self
+                .group_by
+                .iter()
+                .map(|f| f.quoted_name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            clause_parts.push(format!("GROUP BY {}", group_by_cols));
+        }
+
+        let _ = param_idx;
+
+        let tail = if clause_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", clause_parts.join(" "))
+        };
+
+        Ok(SqlResult {
+            sql: format!("SELECT EXISTS (SELECT 1 FROM {}{})", T::TABLE_NAME, tail),
+            values: all_values,
+        })
+    }
+
     /// Validate and build the complete SQL query.
     ///
     /// Returns [`crate::Error::InvalidQuery`] if an invalid combination is detected
     /// (for example, row-level locking combined with `DISTINCT`, `GROUP BY`, or the
-    /// nullable side of an outer join, an invalid `OF` target table list, or a
-    /// `LIMIT`/`OFFSET` exceeding PostgreSQL `BIGINT` range).
+    /// nullable side of an outer join, an invalid `OF` target table list, an invalid
+    /// [`Expression::raw`] placeholder count, or a `LIMIT`/`OFFSET` exceeding PostgreSQL
+    /// `BIGINT` range).
     ///
     /// [`Self::one`], [`Self::all`], and [`Self::optional`] call this method automatically.
     pub fn try_build(self) -> Result<SqlResult, crate::Error> {
@@ -763,7 +998,7 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
             Some(row_lock) => Some(row_lock.to_sql(T::TABLE_NAME)?),
             None => None,
         };
-        Ok(self.build_inner(lock_sql, limit, offset))
+        self.try_build_inner(lock_sql, limit, offset)
     }
 
     /// 构建完整的 SQL 查询
@@ -839,6 +1074,35 @@ impl<T: Domain, Returning: Selectable> SelectBuilder<T, Returning> {
             Some(row) => Ok(Some(Returning::from_row(&row)?)),
             None => Ok(None),
         }
+    }
+
+    /// Execute a `COUNT(*)` query returning the number of matching rows (or distinct/grouped
+    /// result rows when `DISTINCT` / `DISTINCT ON` / `GROUP BY` is set).
+    ///
+    /// Ignores `ORDER BY`, `LIMIT`, `OFFSET`, and row-locking clauses so a filtered query
+    /// builder can be counted directly.
+    pub async fn count<E: Executor>(self, executor: &E) -> Result<i64, crate::Error> {
+        let sql_result = self.try_build_count()?;
+        let prepared = super::PreparedParams::new(sql_result.values)?;
+        let param_refs = prepared.as_params();
+
+        executor
+            .query_scalar::<i64>(&sql_result.sql, &param_refs)
+            .await
+    }
+
+    /// Execute a short-circuiting `SELECT EXISTS (SELECT 1 ...)` query returning `true`
+    /// if at least one row matches the current filters.
+    ///
+    /// Ignores `ORDER BY`, `LIMIT`, `OFFSET`, and row-locking clauses.
+    pub async fn exists<E: Executor>(self, executor: &E) -> Result<bool, crate::Error> {
+        let sql_result = self.try_build_exists()?;
+        let prepared = super::PreparedParams::new(sql_result.values)?;
+        let param_refs = prepared.as_params();
+
+        executor
+            .query_scalar::<bool>(&sql_result.sql, &param_refs)
+            .await
     }
 }
 
@@ -1373,5 +1637,85 @@ mod tests {
             .try_build()
             .unwrap_err();
         assert!(matches!(err_empty, crate::Error::InvalidQuery(_)));
+    }
+
+    #[test]
+    fn test_select_count_and_exists_sql_and_raw_validation() {
+        let count_plain = SelectBuilder::<TestUser>::new()
+            .filter(Expression::comparison(
+                id_field(),
+                Operator::Gt,
+                Value::new(10),
+            ))
+            .order_by(id_field())
+            .limit(5)
+            .offset(2)
+            .try_build_count()
+            .unwrap();
+        assert_eq!(
+            count_plain.sql,
+            "SELECT COUNT(*) FROM users WHERE \"id\" > $1"
+        );
+        assert_eq!(count_plain.values.len(), 1);
+
+        let count_distinct = SelectBuilder::<TestUser>::new()
+            .distinct()
+            .filter(Expression::comparison(
+                id_field(),
+                Operator::Gt,
+                Value::new(10),
+            ))
+            .try_build_count()
+            .unwrap();
+        assert_eq!(
+            count_distinct.sql,
+            "SELECT COUNT(*) FROM (SELECT DISTINCT \"id\", \"name\", \"email\" FROM users WHERE \"id\" > $1) AS \"_conservator_count\""
+        );
+        assert_eq!(count_distinct.values.len(), 1);
+
+        let count_group = SelectBuilder::<TestUser>::new()
+            .group_by(name_field())
+            .try_build_count()
+            .unwrap();
+        assert_eq!(
+            count_group.sql,
+            "SELECT COUNT(*) FROM (SELECT \"id\", \"name\", \"email\" FROM users GROUP BY \"name\") AS \"_conservator_count\""
+        );
+
+        let exists_sql = SelectBuilder::<TestUser>::new()
+            .filter(Expression::comparison(
+                id_field(),
+                Operator::Eq,
+                Value::new(42),
+            ))
+            .order_by(id_field())
+            .limit(10)
+            .try_build_exists()
+            .unwrap();
+        assert_eq!(
+            exists_sql.sql,
+            "SELECT EXISTS (SELECT 1 FROM users WHERE \"id\" = $1)"
+        );
+        assert_eq!(exists_sql.values.len(), 1);
+
+        // Invalid Expression::raw fails try_build / try_build_count / try_build_exists
+        assert!(matches!(
+            SelectBuilder::<TestUser>::new()
+                .filter(Expression::raw("\"id\" = {}", vec![]))
+                .try_build(),
+            Err(crate::Error::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            SelectBuilder::<TestUser>::new()
+                .filter(Expression::raw("\"id\" = {}", vec![]))
+                .try_build_count(),
+            Err(crate::Error::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            SelectBuilder::<TestUser>::new()
+                .filter(Expression::raw("\"id\" = {}", vec![]))
+                .try_build_exists(),
+            Err(crate::Error::InvalidQuery(_))
+        ));
     }
 }

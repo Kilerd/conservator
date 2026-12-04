@@ -67,11 +67,19 @@ let user_id = CreateUser {
 let user = User::fetch_one_by_pk(&user_id, &pool).await?;
 let all_users = User::select().all(&pool).await?;
 
-// UPDATE - Query Builder Style
-User::update()
-    .set(User::COLUMNS.name, "Bob".to_string())
+// UPDATE - Query Builder Style (supports set_if_some, set_raw, execute, returning_optional, returning_all)
+let updated = User::update()
+    .set_raw(User::COLUMNS.updated_at, "now()", vec![])
+    .set_if_some(User::COLUMNS.name, maybe_name)
     .filter(User::COLUMNS.id.eq(user_id))
-    .execute(&pool)
+    .returning_optional(&pool)
+    .await?;
+
+// INSERT with per-column SQL expression (appends or overrides column, auto-renumbers params)
+let created = CreateUser { name: "Alice".into(), email: "alice@example.com".into() }
+    .insert::<User>()
+    .set_raw(User::COLUMNS.created_at, "now()", vec![])
+    .returning_entity(&pool)
     .await?;
 
 // UPDATE - Active Record Style
@@ -79,10 +87,10 @@ let mut user = User::fetch_one_by_pk(&user_id, &pool).await?;
 user.name = "Bob".to_string();
 user.save(&pool).await?;
 
-// DELETE
-User::delete()
+// DELETE (supports execute, returning_optional, returning_all)
+let deleted = User::delete()
     .filter(User::COLUMNS.id.eq(user_id))
-    .execute(&pool)
+    .returning_optional(&pool)
     .await?;
 ```
 
@@ -130,10 +138,12 @@ Job::select()
 
 ### 4. Expression Operators
 - Comparison: `.eq()`, `.ne()`, `.gt()`, `.lt()`, `.gte()`, `.lte()`
-- Pattern: `.like("pattern%")`
+- Pattern (on `Field<String>` & `Field<Option<String>>`): `.like("pattern%")`, `.ilike("pattern%")`, `.ilike_escaped(pattern, '\\')`, `.ilike_contains(needle)`, `escape_like_pattern(raw, '\\')`
 - Null checks: `.is_null()`, `.is_not_null()`
-- List: `.in_list(vec![1, 2, 3])`
+- List / Array: `.in_list(vec![1, 2, 3])` (empty `vec![]` emits `FALSE`), `.eq_any(vec![1, 2, 3])` (`= ANY($n)`), `.eq_any_non_null(vec![...])`
 - Range: `.between(start, end)`
+- Composite tuple cursors: `tuple2(col_a, col_b).lt((a, b))` / `.gt(...)`, `tuple3(...)`
+- Parameterized raw SQL predicates: `Expression::raw("\"spec\"->>'flag' = {}", vec![...])` (supports `{}` / `$?` or `$1..$N`, auto-renumbered & wrapped in parens)
 - Logical: `&` (AND), `|` (OR)
 
 ### 5. Custom Return Types
