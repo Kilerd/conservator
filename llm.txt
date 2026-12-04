@@ -298,14 +298,26 @@ pub async fn find_name(id: i32) -> Option<String> {
 
 ### 9. Migrations
 ```rust
-use conservator::migrate::Migrator;
+use conservator::Migrator;
 
 let migrator = Migrator::from_path("./migrations")?;
 let mut conn = pool.get().await?;
 migrator.run(&mut conn).await?;
+
+// Or embed the SQL in the binary at compile time (path relative to CARGO_MANIFEST_DIR;
+// same file rules and checksums as from_path):
+let mut migrator = conservator::embed_migrations!("migrations");
+// Behind PgBouncer transaction pooling, take pg_advisory_xact_lock per transaction
+// instead of a session-level lock (or run migrations over a direct connection):
+migrator.set_use_xact_advisory_lock(true);
+migrator.run(&mut conn).await?;
 ```
 
-Migration files: `migrations/001_initial.sql`, `002_add_users.sql`, etc.
+Migration files: `migrations/001_initial.sql`, `002_add_users.sql`, etc. (`*.down.*` and non-`.sql` files are skipped).
+PgBouncer (transaction pooling): requires PgBouncer >= 1.21 with `max_prepared_statements > 0`; keep
+`with_statement_cache_capacity` <= 0.75 * `max_prepared_statements` (set before cloning the pool handle);
+avoid session state (`SET` -> `SET LOCAL`, temp tables, `WITH HOLD`, session advisory locks, `LISTEN`);
+the `0A000` evict-and-retry only happens outside transactions. See README "Using with PgBouncer".
 
 ## Common Patterns
 

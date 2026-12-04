@@ -18,8 +18,11 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! To ship the SQL inside the binary instead of reading it at runtime, build the migrator with
+//! [`embed_migrations!`](crate::embed_migrations).
 
-use crate::{Connection, Creatable, Domain, Error, Executor, IntoValue, Value};
+use crate::{Connection, Creatable, Domain, Error, Executor, IntoValue, Transaction, Value};
 use conservator_macro::{Creatable as DeriveCreatable, Domain as DeriveDomain};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -84,6 +87,19 @@ impl Migration {
     }
 }
 
+/// A migration embedded at compile time by [`embed_migrations!`](crate::embed_migrations).
+///
+/// Not intended to be constructed by hand; use [`Migration::new`] for programmatic migrations.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct EmbeddedMigration {
+    pub version: i64,
+    pub description: &'static str,
+    pub sql: &'static str,
+    /// SHA-256 of `sql`, computed by the macro.
+    pub checksum: [u8; 32],
+}
+
 /// Applied migration record from database
 #[derive(Debug)]
 pub struct AppliedMigration {
@@ -115,6 +131,9 @@ pub enum MigrateError {
     MissingSource(i64),
 }
 
+/// Fixed advisory lock key shared by every migrator.
+const MIGRATION_LOCK_ID: i64 = 0x3d32ad9e * 0x636f6e73; // "conservator" hash
+
 /// Database migrator
 #[derive(Debug)]
 pub struct Migrator {
@@ -123,6 +142,10 @@ pub struct Migrator {
     pub locking: bool,
     /// Whether to ignore missing migrations in source (default: false)
     pub ignore_missing: bool,
+    /// Whether to take the advisory lock per transaction (`pg_advisory_xact_lock`) instead of
+    /// holding a session-level lock for the whole run (default: false). See
+    /// [`Self::set_use_xact_advisory_lock`].
+    pub use_xact_advisory_lock: bool,
 }
 
 impl Migrator {
@@ -132,6 +155,36 @@ impl Migrator {
             migrations: Vec::new(),
             locking: true,
             ignore_missing: false,
+            use_xact_advisory_lock: false,
+        }
+    }
+
+    /// Build a migrator from migrations embedded by
+    /// [`embed_migrations!`](crate::embed_migrations).
+    #[doc(hidden)]
+    pub fn from_embedded(embedded: &[EmbeddedMigration]) -> Self {
+        let mut migrations: Vec<Migration> = embedded
+            .iter()
+            .map(|m| {
+                debug_assert_eq!(
+                    Sha256::digest(m.sql.as_bytes()).as_slice(),
+                    m.checksum.as_slice(),
+                    "embedded checksum of migration {} does not match its SQL",
+                    m.version
+                );
+                Migration {
+                    version: m.version,
+                    description: m.description.to_string(),
+                    sql: m.sql.to_string(),
+                    checksum: m.checksum.to_vec(),
+                }
+            })
+            .collect();
+        migrations.sort_by_key(|m| m.version);
+
+        Self {
+            migrations,
+            ..Self::new()
         }
     }
 
@@ -202,8 +255,7 @@ impl Migrator {
 
         Ok(Self {
             migrations,
-            locking: true,
-            ignore_missing: false,
+            ..Self::new()
         })
     }
 
@@ -226,6 +278,42 @@ impl Migrator {
         self
     }
 
+    /// Take the migration advisory lock inside each migration transaction
+    /// (`pg_advisory_xact_lock`) instead of holding a session-level lock (`pg_advisory_lock`)
+    /// for the whole run.
+    ///
+    /// The session-level lock is taken and released by separate statements outside any
+    /// transaction. Behind a transaction-pooling proxy such as PgBouncer
+    /// (`pool_mode = transaction`) those statements can run on different server connections,
+    /// so the unlock misses and the lock leaks. With this option every step runs in a
+    /// transaction that first takes `pg_advisory_xact_lock`, and PostgreSQL releases the lock at
+    /// `COMMIT` / `ROLLBACK`: one transaction creates the history table and validates applied
+    /// migrations, then each pending migration is applied in its own transaction after
+    /// re-checking that a concurrent runner has not applied it in the meantime.
+    ///
+    /// Has no effect when [`Self::set_locking`] is `false`.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use conservator::{Migrator, PooledConnection};
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// // Connection string pointing at PgBouncer in transaction pooling mode
+    /// let pool = PooledConnection::from_url("postgres://app:secret@pgbouncer:6432/app")?;
+    /// let mut conn = pool.get().await?;
+    ///
+    /// let mut migrator = Migrator::from_path("./migrations")?;
+    /// migrator.set_use_xact_advisory_lock(true);
+    /// migrator.run(&mut conn).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_use_xact_advisory_lock(&mut self, enabled: bool) -> &mut Self {
+        self.use_xact_advisory_lock = enabled;
+        self
+    }
+
     /// Get all migrations
     pub fn migrations(&self) -> &[Migration] {
         &self.migrations
@@ -240,7 +328,14 @@ impl Migrator {
     /// 4. Validate checksums of applied migrations
     /// 5. Apply pending migrations in a transaction
     /// 6. Release the lock
+    ///
+    /// With [`Self::set_use_xact_advisory_lock`], the lock is taken inside each transaction
+    /// instead and released by its `COMMIT` / `ROLLBACK`.
     pub async fn run(&self, conn: &mut Connection) -> Result<MigrateReport, MigrateError> {
+        if self.locking && self.use_xact_advisory_lock {
+            return self.run_with_xact_lock(conn).await;
+        }
+
         let mut report = MigrateReport::default();
 
         // Acquire lock
@@ -265,42 +360,9 @@ impl Migrator {
         report: &mut MigrateReport,
     ) -> Result<(), MigrateError> {
         // Ensure migrations table exists
-        self.ensure_migrations_table(conn).await?;
+        Self::ensure_migrations_table(&*conn).await?;
 
-        // Check for dirty state using ORM
-        let dirty = MigrationRecord::select()
-            .filter(MigrationRecord::COLUMNS.success.eq(false))
-            .order_by(MigrationRecord::COLUMNS.version)
-            .limit(1)
-            .optional(conn)
-            .await?;
-
-        if let Some(dirty_record) = dirty {
-            return Err(MigrateError::Dirty(dirty_record.version));
-        }
-
-        // Get applied migrations using ORM
-        let applied_records: Vec<MigrationRecord> = MigrationRecord::select()
-            .filter(MigrationRecord::COLUMNS.success.eq(true))
-            .order_by(MigrationRecord::COLUMNS.version)
-            .all(conn)
-            .await?;
-
-        let applied_map: std::collections::HashMap<i64, Vec<u8>> = applied_records
-            .into_iter()
-            .map(|r| (r.version, r.checksum))
-            .collect();
-
-        // Validate checksums and check for missing
-        if !self.ignore_missing {
-            let source_versions: std::collections::HashSet<i64> =
-                self.migrations.iter().map(|m| m.version).collect();
-            for version in applied_map.keys() {
-                if !source_versions.contains(version) {
-                    return Err(MigrateError::MissingSource(*version));
-                }
-            }
-        }
+        let applied_map = self.load_applied(&*conn).await?;
 
         // Apply pending migrations
         for migration in &self.migrations {
@@ -324,9 +386,115 @@ impl Migrator {
         Ok(())
     }
 
-    async fn ensure_migrations_table(&self, conn: &mut Connection) -> Result<(), MigrateError> {
-        conn.execute(
-            r#"
+    /// Run with `pg_advisory_xact_lock` taken at the start of every transaction (see
+    /// [`Self::set_use_xact_advisory_lock`]).
+    async fn run_with_xact_lock(
+        &self,
+        conn: &mut Connection,
+    ) -> Result<MigrateReport, MigrateError> {
+        let mut report = MigrateReport::default();
+
+        let applied_map = {
+            let tx = conn.begin().await?;
+            Self::lock_xact(&tx).await?;
+            Self::ensure_migrations_table(&tx).await?;
+            let applied_map = self.load_applied(&tx).await?;
+            tx.commit().await?;
+            applied_map
+        };
+
+        for migration in &self.migrations {
+            if let Some(applied_checksum) = applied_map.get(&migration.version) {
+                if *applied_checksum != migration.checksum {
+                    return Err(MigrateError::ChecksumMismatch(migration.version));
+                }
+                report.skipped += 1;
+                continue;
+            }
+
+            let start = std::time::Instant::now();
+            let tx = conn.begin().await?;
+            Self::lock_xact(&tx).await?;
+
+            // Another runner may have applied this version while we waited for the lock.
+            let existing = MigrationRecord::select()
+                .filter(MigrationRecord::COLUMNS.version.eq(migration.version))
+                .optional(&tx)
+                .await?;
+            match existing {
+                Some(record) if !record.success => {
+                    return Err(MigrateError::Dirty(record.version));
+                }
+                Some(record) => {
+                    if record.checksum != migration.checksum {
+                        return Err(MigrateError::ChecksumMismatch(migration.version));
+                    }
+                    tx.commit().await?;
+                    report.skipped += 1;
+                }
+                None => {
+                    Self::apply_in_transaction(&tx, migration, start).await?;
+                    tx.commit().await?;
+                    report.applied.push(AppliedInfo {
+                        version: migration.version,
+                        description: migration.description.clone(),
+                        duration: start.elapsed(),
+                    });
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Reject a dirty history, load the checksums of applied migrations, and (unless
+    /// `ignore_missing` is set) reject applied versions that are missing from the source.
+    async fn load_applied<E: Executor>(
+        &self,
+        executor: &E,
+    ) -> Result<std::collections::HashMap<i64, Vec<u8>>, MigrateError> {
+        // Check for dirty state using ORM
+        let dirty = MigrationRecord::select()
+            .filter(MigrationRecord::COLUMNS.success.eq(false))
+            .order_by(MigrationRecord::COLUMNS.version)
+            .limit(1)
+            .optional(executor)
+            .await?;
+
+        if let Some(dirty_record) = dirty {
+            return Err(MigrateError::Dirty(dirty_record.version));
+        }
+
+        // Get applied migrations using ORM
+        let applied_records: Vec<MigrationRecord> = MigrationRecord::select()
+            .filter(MigrationRecord::COLUMNS.success.eq(true))
+            .order_by(MigrationRecord::COLUMNS.version)
+            .all(executor)
+            .await?;
+
+        let applied_map: std::collections::HashMap<i64, Vec<u8>> = applied_records
+            .into_iter()
+            .map(|r| (r.version, r.checksum))
+            .collect();
+
+        // Validate checksums and check for missing
+        if !self.ignore_missing {
+            let source_versions: std::collections::HashSet<i64> =
+                self.migrations.iter().map(|m| m.version).collect();
+            for version in applied_map.keys() {
+                if !source_versions.contains(version) {
+                    return Err(MigrateError::MissingSource(*version));
+                }
+            }
+        }
+
+        Ok(applied_map)
+    }
+
+    async fn ensure_migrations_table<E: Executor>(executor: &E) -> Result<(), MigrateError> {
+        executor
+            .execute(
+                r#"
             CREATE TABLE IF NOT EXISTS _conservator_migrations (
                 version BIGINT PRIMARY KEY,
                 description TEXT NOT NULL,
@@ -336,9 +504,9 @@ impl Migrator {
                 execution_time_ms BIGINT
             )
             "#,
-            &[],
-        )
-        .await?;
+                &[],
+            )
+            .await?;
 
         Ok(())
     }
@@ -352,7 +520,18 @@ impl Migrator {
 
         // Start transaction
         let tx = conn.begin().await?;
+        Self::apply_in_transaction(&tx, migration, start).await?;
+        tx.commit().await?;
 
+        Ok(start.elapsed())
+    }
+
+    /// Record `migration` as dirty, run its SQL, and mark it successful inside `tx`.
+    async fn apply_in_transaction(
+        tx: &Transaction<'_>,
+        migration: &Migration,
+        start: std::time::Instant,
+    ) -> Result<(), MigrateError> {
         // Insert migration record as dirty (success=FALSE) using Creatable
         let _pk: i64 = CreateMigrationRecord {
             version: migration.version,
@@ -361,7 +540,7 @@ impl Migrator {
             success: false, // dirty state
         }
         .insert::<MigrationRecord>()
-        .returning_pk(&tx)
+        .returning_pk(tx)
         .await?;
 
         // Execute migration SQL
@@ -373,18 +552,25 @@ impl Migrator {
             .set(MigrationRecord::COLUMNS.success, true)
             .set(MigrationRecord::COLUMNS.execution_time_ms, Some(elapsed_ms))
             .filter(MigrationRecord::COLUMNS.version.eq(migration.version))
-            .execute(&tx)
+            .execute(tx)
             .await?;
 
-        tx.commit().await?;
+        Ok(())
+    }
 
-        Ok(start.elapsed())
+    /// Take the transaction-scoped migration lock; PostgreSQL releases it when `tx` ends.
+    async fn lock_xact(tx: &Transaction<'_>) -> Result<(), MigrateError> {
+        let values: Vec<Value> = vec![MIGRATION_LOCK_ID.into_value()];
+        let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+            values.iter().map(|v| v.as_param()).collect();
+
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &params)
+            .await?;
+        Ok(())
     }
 
     async fn lock(&self, conn: &mut Connection) -> Result<(), MigrateError> {
-        // Use a fixed lock ID for migrations
-        let lock_id: i64 = 0x3d32ad9e * 0x636f6e73; // "conservator" hash
-        let values: Vec<Value> = vec![lock_id.into_value()];
+        let values: Vec<Value> = vec![MIGRATION_LOCK_ID.into_value()];
         let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
             values.iter().map(|v| v.as_param()).collect();
 
@@ -393,8 +579,7 @@ impl Migrator {
     }
 
     async fn unlock(&self, conn: &mut Connection) -> Result<(), MigrateError> {
-        let lock_id: i64 = 0x3d32ad9e * 0x636f6e73;
-        let values: Vec<Value> = vec![lock_id.into_value()];
+        let values: Vec<Value> = vec![MIGRATION_LOCK_ID.into_value()];
         let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
             values.iter().map(|v| v.as_param()).collect();
 

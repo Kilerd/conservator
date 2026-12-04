@@ -1,6 +1,8 @@
 //! Migration system integration tests
 
-use conservator::{AppliedInfo, MigrateReport, Migration, Migrator, PooledConnection};
+use conservator::{
+    AppliedInfo, MigrateError, MigrateReport, Migration, Migrator, PooledConnection,
+};
 use deadpool_postgres::{Config, PoolConfig};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -294,4 +296,140 @@ async fn test_migration_ordering() {
     assert_eq!(report.applied[0].version, 1);
     assert_eq!(report.applied[1].version, 2);
     assert_eq!(report.applied[2].version, 3);
+}
+
+fn fixture_dir() -> &'static str {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/migrations")
+}
+
+async fn count(conn: &conservator::Connection, sql: &str) -> i64 {
+    use std::ops::Deref;
+    let client: &tokio_postgres::Client = conn.client().deref();
+    client.query_one(sql, &[]).await.unwrap().get(0)
+}
+
+#[test]
+fn test_embed_migrations_matches_from_path() {
+    let embedded = conservator::embed_migrations!("tests/migrations");
+    let from_disk = Migrator::from_path(fixture_dir()).unwrap();
+
+    let summary = |migrator: &Migrator| {
+        migrator
+            .migrations()
+            .iter()
+            .map(|m| {
+                (
+                    m.version,
+                    m.description.clone(),
+                    m.sql.clone(),
+                    m.checksum.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(summary(&embedded), summary(&from_disk));
+
+    // README.md and the .down.sql file are skipped
+    let versions: Vec<i64> = embedded.migrations().iter().map(|m| m.version).collect();
+    assert_eq!(versions, vec![1, 2]);
+    assert_eq!(embedded.migrations()[0].description, "create widgets");
+    assert_eq!(embedded.migrations()[1].description, "add widget color");
+}
+
+#[tokio::test]
+async fn test_embed_migrations_run_then_from_path_validates() {
+    let pool = setup_test_db().await;
+    let mut conn = pool.get().await.unwrap();
+
+    let report = conservator::embed_migrations!("tests/migrations")
+        .run(&mut conn)
+        .await
+        .unwrap();
+    let applied: Vec<i64> = report.applied.iter().map(|a| a.version).collect();
+    assert_eq!(applied, vec![1, 2]);
+    assert_eq!(
+        count(&conn, "SELECT COUNT(*) FROM widgets WHERE color <> 'grey'").await,
+        2
+    );
+
+    // The checksums recorded from the embedded SQL match the same files read from disk.
+    let report = Migrator::from_path(fixture_dir())
+        .unwrap()
+        .run(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(report.skipped, 2);
+    assert!(!report.has_applied());
+}
+
+#[tokio::test]
+async fn test_xact_advisory_lock_applies_and_leaves_no_session_lock() {
+    let pool = setup_test_db().await;
+    let mut conn = pool.get().await.unwrap();
+
+    let mut migrator = conservator::embed_migrations!("tests/migrations");
+    migrator.set_use_xact_advisory_lock(true);
+
+    let report = migrator.run(&mut conn).await.unwrap();
+    assert_eq!(report.applied.len(), 2);
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()"
+        )
+        .await,
+        0
+    );
+
+    let report = migrator.run(&mut conn).await.unwrap();
+    assert_eq!(report.skipped, 2);
+    assert!(!report.has_applied());
+}
+
+#[tokio::test]
+async fn test_xact_advisory_lock_serializes_concurrent_runners() {
+    let pool = setup_test_db().await;
+    let mut conn_a = pool.get().await.unwrap();
+    let mut conn_b = pool.get().await.unwrap();
+
+    let mut migrator = Migrator::new();
+    migrator.set_use_xact_advisory_lock(true);
+    for version in 1..=5 {
+        migrator.add_migration(Migration::new(
+            version,
+            format!("step {version}"),
+            format!("CREATE TABLE step_{version} (id INT); SELECT pg_sleep(0.05);"),
+        ));
+    }
+
+    // Without the lock both runners would try to apply version 1 and one would fail.
+    let (a, b) = tokio::join!(migrator.run(&mut conn_a), migrator.run(&mut conn_b));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.applied.len() + b.applied.len(), 5);
+    assert_eq!(a.skipped + b.skipped, 5);
+    assert_eq!(
+        count(
+            &conn_a,
+            "SELECT COUNT(*) FROM _conservator_migrations WHERE success"
+        )
+        .await,
+        5
+    );
+}
+
+#[tokio::test]
+async fn test_xact_advisory_lock_detects_checksum_mismatch() {
+    let pool = setup_test_db().await;
+    let mut conn = pool.get().await.unwrap();
+
+    let mut original = Migrator::new();
+    original.set_use_xact_advisory_lock(true);
+    original.add_migration(Migration::new(1, "create", "CREATE TABLE t (id INT)"));
+    original.run(&mut conn).await.unwrap();
+
+    let mut modified = Migrator::new();
+    modified.set_use_xact_advisory_lock(true);
+    modified.add_migration(Migration::new(1, "create", "CREATE TABLE t (id BIGINT)"));
+    let err = modified.run(&mut conn).await.unwrap_err();
+    assert!(matches!(err, MigrateError::ChecksumMismatch(1)));
 }
