@@ -44,7 +44,11 @@ TLS support is opt-in via the `tls-rustls` feature (powered by `rustls` + `tokio
 
 ```toml
 [dependencies]
+# Default TLS backend uses rustls + aws-lc-rs (requires a C compiler on Linux/macOS; NASM on Windows)
 conservator = { version = "0.2", features = ["tls-rustls"] }
+
+# Alternative: rustls + ring (for Windows without NASM or minimal cross-compilation environments)
+# conservator = { version = "0.2", features = ["tls-rustls-ring"] }
 ```
 
 ```rust
@@ -82,7 +86,8 @@ Notes:
 - `channel_binding=disable|prefer|require` is mapped to `deadpool_postgres::Config::channel_binding` (and explicitly forwarded into `tokio_postgres::Config` alongside `target_session_attrs` and `load_balance_hosts`).
 - Common `libpq` query parameters are mapped directly to `deadpool-postgres` / `tokio-postgres`: `application_name`, `fallback_application_name`, `options`, `connect_timeout`, `tcp_user_timeout`, `keepalives`, `keepalives_idle`, `keepalives_interval`, `keepalives_count` / `keepalives_retries`, `target_session_attrs` (`any`, `read-write`, `read-only`), `load_balance_hosts` (`disable`, `random`), `hostaddr`, query overrides for `user`/`password`/`dbname`/`port`, `gssencmode=disable`, and `sslsni=1`. IPv6 literal hosts (`[::1]`) are unwrapped automatically for `tokio-postgres`.
 - Percent-encoded `user`, `password`, `dbname`, and query parameter keys/values are decoded per RFC 3986 (`+` is preserved literally; encode literal `%` as `%25`; malformed `%` escapes, NUL bytes, or invalid UTF-8 return `Error::UrlParse` without leaking credential values).
-- **MSRV note for `tls-rustls`**: Enabling `tls-rustls` pulls in `tokio-postgres-rustls` `0.14` → `sha2` `0.11`, whose newer `0.11.x` patch releases require Rust 1.88. Downstream workspaces using Cargo `resolver = "2"` on Rust 1.85–1.87 should switch to `resolver = "3"` (or `incompatible-rust-versions = "fallback"`) or pin `sha2 = "=0.11.0"` (`cargo update -p sha2 --precise 0.11.0`).
+- **Crypto provider & build requirements (`tls-rustls` vs `tls-rustls-ring`)**: `tls-rustls` defaults to `aws-lc-rs` (requires a C compiler on Linux/macOS and NASM on Windows when prebuilt objects are unavailable). Use `tls-rustls-ring` to select `ring` instead (for Windows without NASM or minimal cross-compile environments). When both `tls-rustls` and `tls-rustls-ring` are enabled simultaneously, `conservator` prefers `aws-lc-rs` and always constructs `rustls::ClientConfig` via `builder_with_provider(...)` so having both providers in the dependency graph never panics.
+- **MSRV note for `tls-rustls` / `tls-rustls-ring`**: Enabling either TLS feature pulls in `tokio-postgres-rustls` `0.14` → `sha2` `0.11`, whose newer `0.11.x` patch releases require Rust 1.88. Downstream workspaces using Cargo `resolver = "2"` on Rust 1.85–1.87 should switch to `resolver = "3"` (or `incompatible-rust-versions = "fallback"`) or pin `sha2 = "=0.11.0"` (`cargo update -p sha2 --precise 0.11.0`).
 - Query parameter names are strictly lowercase and fail closed (matching `libpq`): uppercase/mixed-case variants (e.g. `SSLMODE`, `sslMode`), valid-in-`libpq` but unsupported parameters (e.g. `sslcert`, `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`, `host`, `passfile`, `service`), and unrecognized query parameters all return distinct `Error::UrlParse` errors rather than being silently ignored; use `PooledConnection::from_config` / `from_config_with_tls` for unsupported options.
 - For client certificates (mTLS) or advanced `rustls` settings, pass a custom connector via `PooledConnection::from_url_with_tls(url, tls)` or `PooledConnection::from_config_with_tls(config, tls)`. When constructing a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider(...)` so applications with multiple crypto providers in their dependency graph do not panic.
 

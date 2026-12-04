@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use deadpool_postgres::{Config, Pool, Runtime};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-#[cfg(feature = "tls-rustls")]
+#[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,10 +19,10 @@ use tokio_postgres::{NoTls, Row, Socket, types::FromSql, types::ToSql};
 /// SSL/TLS mode parsed from a PostgreSQL connection URL (`?sslmode=...`).
 ///
 /// Semantics are aligned with PostgreSQL's `libpq`, except that omitting `sslmode` (without
-/// `sslrootcert=system`) always uses plaintext (`NoTls`) so enabling the `tls-rustls` Cargo
-/// feature is strictly additive and does not alter existing connections.
+/// `sslrootcert=system`) always uses plaintext (`NoTls`) so enabling the `tls-rustls` (or
+/// `tls-rustls-ring`) Cargo feature is strictly additive and does not alter existing connections.
 ///
-/// | `sslmode` | `libpq` behavior | `conservator` (`tls-rustls` enabled) | `conservator` (default features) |
+/// | `sslmode` | `libpq` behavior | `conservator` (`tls-rustls` / `tls-rustls-ring` enabled) | `conservator` (default features) |
 /// |---|---|---|---|
 /// | *(omitted)* | `prefer` (`verify-full` if `sslrootcert=system`) | Plaintext (`NoTls`, purely additive), or `verify-full` if `sslrootcert=system` | Plaintext (`NoTls`), or `Err(Error::Tls)` if `sslrootcert=system` |
 /// | `disable` | Plaintext only | Plaintext (`NoTls`) | Plaintext (`NoTls`) |
@@ -102,12 +102,20 @@ impl From<SslMode> for deadpool_postgres::SslMode {
 
 #[cfg(feature = "tls-rustls")]
 fn default_rustls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
-    // tokio-postgres-rustls 0.13 already depends on ring; keep ring to avoid pulling aws-lc-rs.
+    // Prefer `aws-lc-rs` whenever `tls-rustls` is enabled (including when both `tls-rustls`
+    // and `tls-rustls-ring` are enabled simultaneously).
+    std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+#[cfg(all(feature = "tls-rustls-ring", not(feature = "tls-rustls")))]
+fn default_rustls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    // Opt-in `ring` fallback for environments where building `aws-lc-rs` is undesirable
+    // (for example, Windows without NASM or minimal cross-compilation toolchains).
     #[allow(deprecated)]
     std::sync::Arc::new(rustls::crypto::ring::default_provider())
 }
 
-#[cfg(feature = "tls-rustls")]
+#[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
 fn load_root_cert_store(ssl_root_cert: Option<&Path>) -> Result<rustls::RootCertStore, Error> {
     if let Some(path) = ssl_root_cert {
         use rustls::pki_types::{CertificateDer, pem::PemObject};
@@ -156,13 +164,13 @@ fn load_root_cert_store(ssl_root_cert: Option<&Path>) -> Result<rustls::RootCert
 ///
 /// Encrypts the connection and verifies TLS handshake signatures, but skips CA and hostname
 /// validation to match PostgreSQL `libpq` semantics.
-#[cfg(feature = "tls-rustls")]
+#[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
 #[derive(Debug)]
 struct NoCertificateVerification {
     provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
 }
 
-#[cfg(feature = "tls-rustls")]
+#[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
 impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
     fn verify_server_cert(
         &self,
@@ -214,13 +222,13 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
 ///
 /// Delegates full certificate chain, validity, and signature verification to `WebPkiServerVerifier`
 /// while ignoring only hostname mismatch errors.
-#[cfg(feature = "tls-rustls")]
+#[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
 #[derive(Debug)]
 struct CaOnlyServerCertVerifier {
     inner: std::sync::Arc<rustls::client::WebPkiServerVerifier>,
 }
 
-#[cfg(feature = "tls-rustls")]
+#[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
 impl rustls::client::danger::ServerCertVerifier for CaOnlyServerCertVerifier {
     fn verify_server_cert(
         &self,
@@ -269,7 +277,7 @@ impl rustls::client::danger::ServerCertVerifier for CaOnlyServerCertVerifier {
     }
 }
 
-#[cfg(feature = "tls-rustls")]
+#[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
 fn build_rustls_no_verify_connector() -> Result<tokio_postgres_rustls::MakeRustlsConnect, Error> {
     let provider = default_rustls_provider();
     let verifier = Arc::new(NoCertificateVerification {
@@ -285,7 +293,7 @@ fn build_rustls_no_verify_connector() -> Result<tokio_postgres_rustls::MakeRustl
     Ok(tokio_postgres_rustls::MakeRustlsConnect::new(tls_config))
 }
 
-#[cfg(feature = "tls-rustls")]
+#[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
 fn build_rustls_verify_ca_connector(
     ssl_root_cert: &Path,
 ) -> Result<tokio_postgres_rustls::MakeRustlsConnect, Error> {
@@ -310,7 +318,7 @@ fn build_rustls_verify_ca_connector(
     Ok(tokio_postgres_rustls::MakeRustlsConnect::new(tls_config))
 }
 
-#[cfg(feature = "tls-rustls")]
+#[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
 fn build_rustls_verify_full_connector(
     ssl_root_cert: Option<&Path>,
 ) -> Result<tokio_postgres_rustls::MakeRustlsConnect, Error> {
@@ -1321,7 +1329,7 @@ impl PooledConnection {
     ///
     /// # TLS behavior (compared with `libpq`)
     ///
-    /// | `sslmode` | `libpq` | `conservator` (`tls-rustls`) | `conservator` (default) |
+    /// | `sslmode` | `libpq` | `conservator` (`tls-rustls` / `tls-rustls-ring`) | `conservator` (default) |
     /// |---|---|---|---|
     /// | *(omitted)* | `prefer` (`verify-full` if `sslrootcert=system`) | Plaintext (`NoTls`), or `verify-full` if `sslrootcert=system` | Plaintext (`NoTls`), or `Err(Error::Tls)` if `sslrootcert=system` |
     /// | `disable` | Plaintext | Plaintext (`NoTls`); rejects `sslrootcert=system` | Plaintext (`NoTls`); rejects `sslrootcert=system` |
@@ -1404,14 +1412,14 @@ impl PooledConnection {
     /// Create a connection pool from a `deadpool_postgres::Config`.
     ///
     /// Respects `config.ssl_mode`:
-    /// - `None` and `Some(SslMode::Disable)` always use `NoTls` (enabling `tls-rustls` is purely
+    /// - `None` and `Some(SslMode::Disable)` always use `NoTls` (enabling a TLS feature is purely
     ///   additive when `ssl_mode` is omitted).
-    /// - With `tls-rustls` enabled, `Some(SslMode::Prefer)` and `Some(SslMode::Require)` use
+    /// - With `tls-rustls` or `tls-rustls-ring` enabled, `Some(SslMode::Prefer)` and `Some(SslMode::Require)` use
     ///   `rustls` without certificate verification (matching `libpq`). Because
     ///   `deadpool_postgres::SslMode` has no `VerifyCa`/`VerifyFull` variants, use
     ///   [`Self::from_url`] (with `sslmode=verify-full`) or [`Self::from_config_with_tls`] for
     ///   verified TLS in production.
-    /// - Without `tls-rustls`, `None`, `Disable`, and `Prefer` use `NoTls`, while `Require`
+    /// - Without a TLS feature, `None`, `Disable`, and `Prefer` use `NoTls`, while `Require`
     ///   returns [`Error::Tls`].
     ///
     /// # Example
@@ -1604,7 +1612,7 @@ impl PooledConnection {
         self.pool.manager().statement_caches.clear();
     }
 
-    #[cfg(feature = "tls-rustls")]
+    #[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
     fn create_pool_for_ssl_mode(
         config: Config,
         pg_extras: &PgConfigExtras,
@@ -1636,7 +1644,7 @@ impl PooledConnection {
         }
     }
 
-    #[cfg(not(feature = "tls-rustls"))]
+    #[cfg(not(any(feature = "tls-rustls", feature = "tls-rustls-ring")))]
     fn create_pool_for_ssl_mode(
         config: Config,
         pg_extras: &PgConfigExtras,
@@ -1649,23 +1657,23 @@ impl PooledConnection {
                 Self::from_config_with_tls_and_extras(config, pg_extras, NoTls)
             }
             (None, Some(_)) => Err(Error::Tls(
-                "sslrootcert requires TLS support; enable the `tls-rustls` feature \
-                 or use `from_url_with_tls` / `from_config_with_tls`"
+                "sslrootcert requires TLS support; enable the `tls-rustls` (or `tls-rustls-ring`) \
+                 feature or use `from_url_with_tls` / `from_config_with_tls`"
                     .to_string(),
             )),
             (Some(SslMode::Require), _) => Err(Error::Tls(
-                "sslmode=require requires TLS support; enable the `tls-rustls` feature \
-                 or use `from_url_with_tls` / `from_config_with_tls`"
+                "sslmode=require requires TLS support; enable the `tls-rustls` (or `tls-rustls-ring`) \
+                 feature or use `from_url_with_tls` / `from_config_with_tls`"
                     .to_string(),
             )),
             (Some(SslMode::VerifyCa), _) => Err(Error::Tls(
-                "sslmode=verify-ca requires TLS support; enable the `tls-rustls` feature \
-                 or use `from_url_with_tls` / `from_config_with_tls`"
+                "sslmode=verify-ca requires TLS support; enable the `tls-rustls` (or `tls-rustls-ring`) \
+                 feature or use `from_url_with_tls` / `from_config_with_tls`"
                     .to_string(),
             )),
             (Some(SslMode::VerifyFull), _) => Err(Error::Tls(
-                "sslmode=verify-full requires TLS support; enable the `tls-rustls` feature \
-                 or use `from_url_with_tls` / `from_config_with_tls`"
+                "sslmode=verify-full requires TLS support; enable the `tls-rustls` (or `tls-rustls-ring`) \
+                 feature or use `from_url_with_tls` / `from_config_with_tls`"
                     .to_string(),
             )),
         }
@@ -2885,7 +2893,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "tls-rustls"))]
+    #[cfg(not(any(feature = "tls-rustls", feature = "tls-rustls-ring")))]
     #[test]
     fn test_from_url_tls_modes_fail_without_tls_feature() {
         for url in [
@@ -2911,7 +2919,35 @@ mod tests {
         assert!(matches!(err_cfg, Error::Tls(_)));
     }
 
-    #[cfg(feature = "tls-rustls")]
+    #[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
+    #[test]
+    fn test_default_rustls_provider_selection() {
+        let selected = default_rustls_provider();
+        let selected_rng = format!("{:?}", selected.secure_random);
+
+        #[cfg(feature = "tls-rustls")]
+        {
+            let expected = rustls::crypto::aws_lc_rs::default_provider();
+            assert_eq!(selected_rng, format!("{:?}", expected.secure_random));
+            assert_eq!(selected.cipher_suites, expected.cipher_suites);
+        }
+
+        #[cfg(all(feature = "tls-rustls-ring", not(feature = "tls-rustls")))]
+        {
+            #[allow(deprecated)]
+            let expected = rustls::crypto::ring::default_provider();
+            assert_eq!(selected_rng, format!("{:?}", expected.secure_random));
+            assert_eq!(selected.cipher_suites, expected.cipher_suites);
+        }
+
+        // Building connectors must succeed explicitly via builder_with_provider without
+        // requiring a process-wide CryptoProvider::install_default (even when both features
+        // are enabled simultaneously).
+        assert!(build_rustls_no_verify_connector().is_ok());
+        assert!(build_rustls_verify_full_connector(None).is_ok());
+    }
+
+    #[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
     #[test]
     fn test_from_url_tls_modes_and_sslrootcert_errors_with_tls_feature() {
         for mode in ["require", "verify-full"] {

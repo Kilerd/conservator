@@ -10,7 +10,20 @@ rust-version.workspace = true
 
 [features]
 default = []
-tls-rustls = ["dep:tokio-postgres-rustls", "dep:rustls", "dep:webpki-roots"]
+tls-rustls = [
+    "dep:tokio-postgres-rustls",
+    "dep:rustls",
+    "dep:webpki-roots",
+    "tokio-postgres-rustls/aws-lc-rs",
+    "rustls/aws_lc_rs",
+]
+tls-rustls-ring = [
+    "dep:tokio-postgres-rustls",
+    "dep:rustls",
+    "dep:webpki-roots",
+    "tokio-postgres-rustls/ring",
+    "rustls/ring",
+]
 
 [dependencies]
 async-trait = "0.1"
@@ -26,7 +39,7 @@ thiserror = "1.0"
 url = "2.5"
 sha2 = "0.10"
 tokio-postgres-rustls = { version = "0.14", optional = true }
-rustls = { version = "0.23.24", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls = { version = "0.23.24", default-features = false, features = ["std", "tls12"], optional = true }
 webpki-roots = { version = "1", optional = true }
 
 
