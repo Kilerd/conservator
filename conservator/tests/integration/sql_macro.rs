@@ -1,8 +1,9 @@
 //! SQL macro integration tests
 //!
-//! Tests all 5 action types (fetch, exists, find, fetch_all, execute) with real database.
+//! Tests all 6 action types (fetch, exists, find, fetch_all, execute, scalar)
+//! and named parameter parsing edge cases with a real PostgreSQL database.
 
-use conservator::{Domain, Executor, PooledConnection, Selectable, sql};
+use conservator::{Domain, Error, Executor, PooledConnection, Selectable, sql};
 use deadpool_postgres::{Config, PoolConfig};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -145,6 +146,58 @@ pub async fn update_user_name(id: i32, name: &str) -> () {
 #[sql(execute)]
 pub async fn delete_user(id: i32) -> () {
     "DELETE FROM users WHERE id = :id"
+}
+
+// Test execute action returning affected row count (u64)
+#[sql(execute)]
+pub async fn deactivate_users_by_name(name: &str) -> u64 {
+    "UPDATE users SET active = false WHERE name = :name"
+}
+
+// Test scalar action returning required value
+#[sql(scalar)]
+pub async fn count_users_by_active(active: bool) -> i64 {
+    "SELECT COUNT(*) FROM users WHERE active = :active"
+}
+
+// Test scalar action returning single String
+#[sql(scalar)]
+pub async fn fetch_user_name(id: i32) -> String {
+    "SELECT name FROM users WHERE id = :id"
+}
+
+// Test scalar action returning Option<T> (0 rows or SQL NULL -> None)
+#[sql(scalar)]
+pub async fn find_user_name(id: i32) -> Option<String> {
+    "SELECT name FROM users WHERE id = :id"
+}
+
+#[sql(scalar)]
+pub async fn max_user_name() -> Option<String> {
+    "SELECT MAX(name) FROM users"
+}
+
+#[sql(scalar)]
+pub async fn find_any_user_name() -> Option<String> {
+    "SELECT name FROM users"
+}
+
+// Test prefix parameter names (:user and :user_id)
+#[sql(find)]
+pub async fn find_by_user_and_user_id(user: &str, user_id: i32) -> Option<User> {
+    "SELECT id, name, email, active FROM users WHERE name = :user AND id = :user_id"
+}
+
+// Test repeated named parameter
+#[sql(find)]
+pub async fn find_by_name_or_email(term: &str) -> Option<User> {
+    "SELECT id, name, email, active FROM users WHERE name = :term OR email = :term"
+}
+
+// Test named parameter alongside SQL literal colons and PostgreSQL casts
+#[sql(find)]
+pub async fn find_user_with_cast_and_literal(id: i32) -> Option<User> {
+    "SELECT id, name, email, active FROM users WHERE id = :id::int4 AND email <> 'literal:id@example.com'"
 }
 
 #[tokio::test]
@@ -414,4 +467,105 @@ async fn test_execute_action_delete() {
     // Verify deleted
     let exists = user_exists("leo@example.com", &client).await.unwrap();
     assert!(!exists);
+}
+
+#[tokio::test]
+async fn test_execute_action_returns_affected_row_count() {
+    let pool = setup_test_db().await;
+    let client = pool.get().await.unwrap();
+
+    client
+        .execute(
+            "INSERT INTO users (name, email, active) VALUES
+                ('Sam', 'sam1@example.com', true),
+                ('Sam', 'sam2@example.com', true),
+                ('Alex', 'alex@example.com', true)",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let updated_none = deactivate_users_by_name("Nobody", &client).await.unwrap();
+    assert_eq!(updated_none, 0);
+
+    let updated_two = deactivate_users_by_name("Sam", &client).await.unwrap();
+    assert_eq!(updated_two, 2);
+
+    let active_count = count_users_by_active(true, &client).await.unwrap();
+    assert_eq!(active_count, 1);
+}
+
+#[tokio::test]
+async fn test_scalar_action_required_and_optional() {
+    let pool = setup_test_db().await;
+    let client = pool.get().await.unwrap();
+
+    // Empty table: COUNT(*) is 0, MAX(name) is SQL NULL -> None
+    assert_eq!(count_users_by_active(true, &client).await.unwrap(), 0);
+    assert_eq!(max_user_name(&client).await.unwrap(), None);
+    assert_eq!(find_user_name(1, &client).await.unwrap(), None);
+    assert!(fetch_user_name(1, &client).await.is_err());
+
+    client
+        .execute(
+            "INSERT INTO users (name, email, active) VALUES ('Mia', 'mia@example.com', true)",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(fetch_user_name(1, &client).await.unwrap(), "Mia");
+    assert_eq!(
+        find_user_name(1, &client).await.unwrap(),
+        Some("Mia".to_string())
+    );
+    assert_eq!(
+        max_user_name(&client).await.unwrap(),
+        Some("Mia".to_string())
+    );
+
+    // More than one row with Option<T> returns Error::TooManyRows
+    client
+        .execute(
+            "INSERT INTO users (name, email, active) VALUES ('Noah', 'noah@example.com', true)",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let err = find_any_user_name(&client).await.unwrap_err();
+    assert!(matches!(err, Error::TooManyRows(2)));
+}
+
+#[tokio::test]
+async fn test_named_param_prefix_reuse_and_literals() {
+    let pool = setup_test_db().await;
+    let client = pool.get().await.unwrap();
+
+    client
+        .execute(
+            "INSERT INTO users (name, email, active) VALUES ('Quinn', 'quinn@example.com', true)",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // Prefix parameters :user and :user_id must not collide
+    let found = find_by_user_and_user_id("Quinn", 1, &client).await.unwrap();
+    assert_eq!(
+        found.as_ref().map(|u| u.email.as_str()),
+        Some("quinn@example.com")
+    );
+
+    // Repeated parameter :term works for both name and email
+    let by_name = find_by_name_or_email("Quinn", &client).await.unwrap();
+    assert!(by_name.is_some());
+    let by_email = find_by_name_or_email("quinn@example.com", &client)
+        .await
+        .unwrap();
+    assert!(by_email.is_some());
+
+    // Cast (:id::int4) and colon inside string literal ('literal:id@example.com')
+    let with_cast = find_user_with_cast_and_literal(1, &client).await.unwrap();
+    assert_eq!(with_cast.as_ref().map(|u| u.name.as_str()), Some("Quinn"));
 }

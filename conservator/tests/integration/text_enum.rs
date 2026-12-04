@@ -1,4 +1,4 @@
-use conservator::{Creatable, Domain, Executor, PooledConnection, TextEnum};
+use conservator::{Creatable, Domain, Executor, PooledConnection, Selectable, TextEnum, sql};
 use deadpool_postgres::{Config, PoolConfig};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
@@ -137,7 +137,10 @@ async fn test_text_enum_insert_and_query() {
         priority: Priority::High,
     };
 
-    let msg: Message = Message::insert(create).returning_entity(&conn).await.unwrap();
+    let msg: Message = Message::insert(create)
+        .returning_entity(&conn)
+        .await
+        .unwrap();
 
     assert_eq!(msg.content, "Hello");
     assert_eq!(msg.message_type, MessageType::Inbound);
@@ -207,7 +210,11 @@ async fn test_text_enum_filter() {
         .unwrap();
 
     assert_eq!(inbound_messages.len(), 2);
-    assert!(inbound_messages.iter().all(|m| m.message_type == MessageType::Inbound));
+    assert!(
+        inbound_messages
+            .iter()
+            .all(|m| m.message_type == MessageType::Inbound)
+    );
 }
 
 #[tokio::test]
@@ -222,7 +229,10 @@ async fn test_text_enum_update() {
         priority: Priority::Low,
     };
 
-    let msg: Message = Message::insert(create).returning_entity(&conn).await.unwrap();
+    let msg: Message = Message::insert(create)
+        .returning_entity(&conn)
+        .await
+        .unwrap();
 
     // Update status
     Message::update()
@@ -238,10 +248,7 @@ async fn test_text_enum_update() {
 
     // Verify raw value
     let row = conn
-        .query_one(
-            "SELECT status FROM messages WHERE id = $1",
-            &[&msg.id],
-        )
+        .query_one("SELECT status FROM messages WHERE id = $1", &[&msg.id])
         .await
         .unwrap();
     let status: String = row.get("status");
@@ -271,10 +278,101 @@ async fn test_text_enum_in_list() {
 
     // Query with IN list
     let high_priority: Vec<Message> = Message::select()
-        .filter(Message::COLUMNS.priority.in_list(vec![Priority::High, Priority::Medium]))
+        .filter(
+            Message::COLUMNS
+                .priority
+                .in_list(vec![Priority::High, Priority::Medium]),
+        )
         .all(&conn)
         .await
         .unwrap();
 
     assert_eq!(high_priority.len(), 2);
+}
+
+#[sql(fetch_all)]
+async fn find_messages_by_status_and_priority(status: Status, priority: &Priority) -> Vec<Message> {
+    "SELECT id, content, message_type, status, priority FROM messages \
+     WHERE status = :status AND priority = :priority ORDER BY id"
+}
+
+#[sql(execute)]
+async fn update_status_for_type(new_status: Status, message_type: MessageType) -> u64 {
+    "UPDATE messages SET status = :new_status WHERE message_type = :message_type"
+}
+
+#[sql(scalar)]
+async fn count_by_status(status: Status) -> i64 {
+    "SELECT COUNT(*) FROM messages WHERE status = :status"
+}
+
+#[sql(scalar)]
+async fn find_message_status(id: i32) -> Option<Status> {
+    "SELECT status FROM messages WHERE id = :id"
+}
+
+#[tokio::test]
+async fn test_text_enum_direct_query_params_and_sql_macro() {
+    let pool = setup_test_db().await;
+    let conn = pool.get().await.unwrap();
+
+    for (content, message_type, status, priority) in [
+        ("m1", MessageType::Inbound, Status::Active, Priority::High),
+        (
+            "m2",
+            MessageType::Inbound,
+            Status::PendingReview,
+            Priority::High,
+        ),
+        ("m3", MessageType::Outbound, Status::Active, Priority::Low),
+    ] {
+        Message::insert(CreateMessage {
+            content: content.to_string(),
+            message_type,
+            status,
+            priority,
+        })
+        .returning_pk(&conn)
+        .await
+        .unwrap();
+    }
+
+    // Pass TextEnum directly as Executor query parameter (no SqlTypeWrapper needed)
+    let rows = conn
+        .query(
+            "SELECT content FROM messages WHERE status = $1 ORDER BY id",
+            &[&Status::Active],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].get::<_, String>("content"), "m1");
+    assert_eq!(rows[1].get::<_, String>("content"), "m3");
+
+    // Read TextEnum directly via query_scalar and row.try_get
+    let fetched_status: Status = conn
+        .query_scalar("SELECT status FROM messages WHERE content = $1", &[&"m2"])
+        .await
+        .unwrap();
+    assert_eq!(fetched_status, Status::PendingReview);
+
+    // Use TextEnum directly in #[sql(fetch_all)], #[sql(scalar)], and #[sql(execute)]
+    let matched = find_messages_by_status_and_priority(Status::Active, &Priority::High, &conn)
+        .await
+        .unwrap();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].content, "m1");
+
+    assert_eq!(count_by_status(Status::Active, &conn).await.unwrap(), 2);
+    assert_eq!(
+        find_message_status(matched[0].id, &conn).await.unwrap(),
+        Some(Status::Active)
+    );
+    assert_eq!(find_message_status(9999, &conn).await.unwrap(), None);
+
+    let updated = update_status_for_type(Status::Inactive, MessageType::Inbound, &conn)
+        .await
+        .unwrap();
+    assert_eq!(updated, 2);
+    assert_eq!(count_by_status(Status::Inactive, &conn).await.unwrap(), 2);
 }

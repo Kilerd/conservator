@@ -1,11 +1,9 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::str::FromStr;
 
 use itertools::Itertools;
-use once_cell::sync::Lazy;
 use proc_macro2::Span;
 use quote::{format_ident, quote};
-use regex::Regex;
 use strum::EnumString;
 use syn::spanned::Spanned;
 use syn::{
@@ -13,28 +11,211 @@ use syn::{
     parse2,
 };
 
-/// Static regex for matching SQL parameters (e.g., :param_name)
-/// This is compiled once at first use and cached for subsequent macro expansions
-static PARAM_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"[^:]:(\w+)").expect("BUG: invalid regex pattern in conservator_macro")
-});
+fn parse_dollar_quote_tag(bytes: &[u8], start: usize) -> Option<usize> {
+    debug_assert_eq!(bytes[start], b'$');
+    let len = bytes.len();
+    if start + 1 >= len {
+        return None;
+    }
+    if bytes[start + 1] == b'$' {
+        return Some(start + 2);
+    }
+    if !(bytes[start + 1].is_ascii_alphabetic() || bytes[start + 1] == b'_') {
+        return None;
+    }
+    let mut idx = start + 2;
+    while idx < len && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
+        idx += 1;
+    }
+    if idx < len && bytes[idx] == b'$' {
+        Some(idx + 1)
+    } else {
+        None
+    }
+}
 
-fn extract_inner_type<'a>(ty: &'a Type, wrapper: &'a str) -> Option<&'a Type> {
-    if let Type::Path(syn::TypePath { qself: None, path }) = ty {
-        if let Some(segment) = path.segments.last() {
-            if segment.ident == wrapper {
-                if let PathArguments::AngleBracketed(AngleBracketedGenericArguments {
-                    args, ..
-                }) = &segment.arguments
-                {
-                    if let Some(syn::GenericArgument::Type(inner_type)) = args.first() {
-                        return Some(inner_type);
+/// Replace `:param_name` placeholders with PostgreSQL positional parameters (`$1`, `$2`, ...)
+/// in a single lexical pass.
+///
+/// Preserves SQL literals (`'...'`, `E'...'`, `$$...$$`), quoted identifiers (`"..."`),
+/// line/block comments (`--`, `/* ... */`), PostgreSQL casts (`::type`), and array slices (`[1:3]`).
+/// Parameter indices are deterministic (assigned in first-appearance order) and repeated
+/// references to the same parameter reuse the same `$N` placeholder without prefix collisions.
+fn replace_named_params(sql: &str) -> (String, Vec<String>) {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut params: Vec<String> = Vec::new();
+    let mut param_indices: HashMap<String, usize> = HashMap::new();
+    let mut i = 0;
+
+    while i < len {
+        match bytes[i] {
+            // Single-quoted string literal ('...'), including PostgreSQL E'...' escape strings.
+            b'\'' => {
+                let is_escape_str = i > 0
+                    && matches!(bytes[i - 1], b'e' | b'E')
+                    && (i == 1 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
+                let start = i;
+                i += 1;
+                while i < len {
+                    if is_escape_str && bytes[i] == b'\\' && i + 1 < len {
+                        let ch = sql[i + 1..].chars().next().unwrap();
+                        i += 1 + ch.len_utf8();
+                        continue;
+                    }
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        if i < len && bytes[i] == b'\'' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&sql[start..i]);
+            }
+            // Double-quoted identifier ("...").
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        if i < len && bytes[i] == b'"' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&sql[start..i]);
+            }
+            // Line comment (-- ... \n).
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                let start = i;
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                out.push_str(&sql[start..i]);
+            }
+            // Block comment (/* ... */), supporting PostgreSQL nested comments.
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                let start = i;
+                i += 2;
+                let mut depth = 1usize;
+                while i < len && depth > 0 {
+                    if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
                     }
                 }
+                out.push_str(&sql[start..i]);
+            }
+            // Dollar-quoted string ($tag$...$tag$).
+            b'$' => {
+                if let Some(tag_end) = parse_dollar_quote_tag(bytes, i) {
+                    let tag = &bytes[i..tag_end];
+                    let start = i;
+                    let mut scan = tag_end;
+                    let mut closed = false;
+                    while scan + tag.len() <= len {
+                        if &bytes[scan..scan + tag.len()] == tag {
+                            scan += tag.len();
+                            closed = true;
+                            break;
+                        }
+                        scan += 1;
+                    }
+                    if closed {
+                        out.push_str(&sql[start..scan]);
+                        i = scan;
+                    } else {
+                        out.push('$');
+                        i += 1;
+                    }
+                } else {
+                    out.push('$');
+                    i += 1;
+                }
+            }
+            // Colon: PostgreSQL cast (::), named parameter (:ident), or literal colon.
+            b':' => {
+                if i + 1 < len && bytes[i + 1] == b':' {
+                    out.push_str("::");
+                    i += 2;
+                } else if i + 1 < len
+                    && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+                {
+                    let ident_start = i + 1;
+                    let mut ident_end = ident_start + 1;
+                    while ident_end < len
+                        && (bytes[ident_end].is_ascii_alphanumeric() || bytes[ident_end] == b'_')
+                    {
+                        ident_end += 1;
+                    }
+                    let name = &sql[ident_start..ident_end];
+                    let param_idx = match param_indices.get(name) {
+                        Some(&idx) => idx,
+                        None => {
+                            params.push(name.to_string());
+                            let idx = params.len();
+                            param_indices.insert(name.to_string(), idx);
+                            idx
+                        }
+                    };
+                    out.push('$');
+                    out.push_str(&param_idx.to_string());
+                    i = ident_end;
+                } else {
+                    out.push(':');
+                    i += 1;
+                }
+            }
+            _ => {
+                let ch = sql[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
             }
         }
     }
-    None
+
+    (out, params)
+}
+
+fn is_unit_type(ty: &Type) -> bool {
+    matches!(ty, Type::Tuple(tuple) if tuple.elems.is_empty())
+}
+
+fn is_u64_type(ty: &Type) -> bool {
+    matches!(ty, Type::Path(syn::TypePath { qself: None, path }) if path.is_ident("u64"))
+}
+
+fn extract_inner_type<'a>(ty: &'a Type, wrapper: &'a str) -> Option<&'a Type> {
+    let Type::Path(syn::TypePath { qself: None, path }) = ty else {
+        return None;
+    };
+    let segment = path.segments.last()?;
+    if segment.ident != wrapper {
+        return None;
+    }
+    let PathArguments::AngleBracketed(AngleBracketedGenericArguments { args, .. }) =
+        &segment.arguments
+    else {
+        return None;
+    };
+    match args.first() {
+        Some(syn::GenericArgument::Type(inner_type)) => Some(inner_type),
+        _ => None,
+    }
 }
 
 #[derive(Debug, EnumString)]
@@ -45,15 +226,22 @@ enum Action {
     Find,
     FetchAll,
     Execute,
+    Scalar,
 }
 
-impl Action {
-    fn build_conservator_query(
-        &self,
-        fields: &[String],
-        fetch_model: &proc_macro2::TokenStream,
-        sql: String,
-    ) -> proc_macro2::TokenStream {
+enum ActionSpec {
+    Fetch(proc_macro2::TokenStream),
+    Exists,
+    Find(proc_macro2::TokenStream),
+    FetchAll(proc_macro2::TokenStream),
+    ExecuteUnit,
+    ExecuteCount,
+    Scalar(proc_macro2::TokenStream),
+    ScalarOpt(proc_macro2::TokenStream),
+}
+
+impl ActionSpec {
+    fn build_conservator_query(&self, fields: &[String], sql: String) -> proc_macro2::TokenStream {
         let fields = fields
             .iter()
             .filter(|&field| !field.eq("executor"))
@@ -61,21 +249,21 @@ impl Action {
             .collect_vec();
 
         match self {
-            Action::Fetch => {
+            ActionSpec::Fetch(fetch_model) => {
                 quote! {
                     let params: Vec<&(dyn ::tokio_postgres::types::ToSql + Sync)> = vec![#(&#fields,)*];
                     let row = executor.query_one(#sql, &params).await?;
                     #fetch_model::from_row(&row)
                 }
             }
-            Action::Exists => {
+            ActionSpec::Exists => {
                 let exist_wrapper_sql = format!("select exists({})", sql);
                 quote! {
                     let params: Vec<&(dyn ::tokio_postgres::types::ToSql + Sync)> = vec![#(&#fields,)*];
                     executor.query_scalar(#exist_wrapper_sql, &params).await
                 }
             }
-            Action::Find => {
+            ActionSpec::Find(fetch_model) => {
                 quote! {
                     let params: Vec<&(dyn ::tokio_postgres::types::ToSql + Sync)> = vec![#(&#fields,)*];
                     match executor.query_opt(#sql, &params).await? {
@@ -84,46 +272,92 @@ impl Action {
                     }
                 }
             }
-            Action::FetchAll => {
+            ActionSpec::FetchAll(fetch_model) => {
                 quote! {
                     let params: Vec<&(dyn ::tokio_postgres::types::ToSql + Sync)> = vec![#(&#fields,)*];
                     let rows = executor.query(#sql, &params).await?;
                     rows.iter().map(|row| #fetch_model::from_row(row)).collect()
                 }
             }
-            Action::Execute => {
+            ActionSpec::ExecuteUnit => {
                 quote! {
                     let params: Vec<&(dyn ::tokio_postgres::types::ToSql + Sync)> = vec![#(&#fields,)*];
                     executor.execute(#sql, &params).await?;
                     Ok(())
                 }
             }
+            ActionSpec::ExecuteCount => {
+                quote! {
+                    let params: Vec<&(dyn ::tokio_postgres::types::ToSql + Sync)> = vec![#(&#fields,)*];
+                    executor.execute(#sql, &params).await
+                }
+            }
+            ActionSpec::Scalar(scalar_type) => {
+                quote! {
+                    let params: Vec<&(dyn ::tokio_postgres::types::ToSql + Sync)> = vec![#(&#fields,)*];
+                    executor.query_scalar::<#scalar_type>(#sql, &params).await
+                }
+            }
+            ActionSpec::ScalarOpt(inner_type) => {
+                quote! {
+                    let params: Vec<&(dyn ::tokio_postgres::types::ToSql + Sync)> = vec![#(&#fields,)*];
+                    match executor.query_opt(#sql, &params).await? {
+                        Some(row) => row
+                            .try_get::<_, Option<#inner_type>>(0)
+                            .map_err(::conservator::Error::from),
+                        None => Ok(None),
+                    }
+                }
+            }
         }
     }
+}
 
+impl Action {
     fn extract_and_build_ret_type(
         &self,
         ident: &ReturnType,
-    ) -> Result<(proc_macro2::TokenStream, proc_macro2::TokenStream), (Span, &'static str)> {
+    ) -> Result<(ActionSpec, proc_macro2::TokenStream), (Span, &'static str)> {
         let span = ident.span();
         match ident {
             ReturnType::Default => Err((span, "default return type does not support")),
             ReturnType::Type(_, inner) => match self {
-                Action::Fetch => Ok((quote! {#inner}, quote! { #inner })),
-                Action::Exists => Ok((quote! {bool}, quote! { bool })),
+                Action::Fetch => Ok((ActionSpec::Fetch(quote! {#inner}), quote! { #inner })),
+                Action::Exists => Ok((ActionSpec::Exists, quote! { bool })),
                 Action::Find => {
                     let Some(inner_type) = extract_inner_type(inner, "Option") else {
                         return Err((span, "find method need a option type"));
                     };
-                    Ok((quote! {#inner_type}, quote! { #inner }))
+                    Ok((ActionSpec::Find(quote! {#inner_type}), quote! { #inner }))
                 }
                 Action::FetchAll => {
                     let Some(inner_type) = extract_inner_type(inner, "Vec") else {
                         return Err((span, "fetchall method need a vec type"));
                     };
-                    Ok((quote! {#inner_type}, quote! { #inner }))
+                    Ok((
+                        ActionSpec::FetchAll(quote! {#inner_type}),
+                        quote! { #inner },
+                    ))
                 }
-                Action::Execute => Ok((quote! {()}, quote! { () })),
+                Action::Execute => {
+                    if is_u64_type(inner) {
+                        Ok((ActionSpec::ExecuteCount, quote! { u64 }))
+                    } else if is_unit_type(inner) {
+                        Ok((ActionSpec::ExecuteUnit, quote! { () }))
+                    } else {
+                        Err((span, "execute method must return u64 or ()"))
+                    }
+                }
+                Action::Scalar => {
+                    if let Some(inner_type) = extract_inner_type(inner, "Option") {
+                        Ok((
+                            ActionSpec::ScalarOpt(quote! {#inner_type}),
+                            quote! { #inner },
+                        ))
+                    } else {
+                        Ok((ActionSpec::Scalar(quote! {#inner}), quote! { #inner }))
+                    }
+                }
             },
         }
     }
@@ -145,13 +379,14 @@ pub(crate) fn handler(
         Err(_) => return Err((input_span, "unknown action type")),
     };
 
+    let attrs = &method.attrs;
     let vis = &method.vis;
     let ident = &method.sig.ident;
     let inputs = &method.sig.inputs;
 
     let output = &method.sig.output;
 
-    let (fetch_model, return_type) = action.extract_and_build_ret_type(output)?;
+    let (action_spec, return_type) = action.extract_and_build_ret_type(output)?;
     let body = &method.block;
     let body: Vec<proc_macro2::TokenStream> = body
         .stmts
@@ -159,18 +394,8 @@ pub(crate) fn handler(
         .map(|stmt| match &stmt {
             Stmt::Expr(Expr::Lit(expr_lit)) => match &expr_lit.lit {
                 Lit::Str(lit_str) => {
-                    let mut sql = lit_str.value();
-                    let matched: HashSet<String> = PARAM_REGEX
-                        .captures_iter(&sql)
-                        .map(|mat| mat[1].to_string())
-                        .collect();
-                    let matched_fields = matched.into_iter().collect_vec();
-
-                    matched_fields.iter().enumerate().for_each(|(idx, field)| {
-                        sql = sql.replace(&format!(":{}", field), &format!("${}", idx + 1));
-                    });
-                    let query_stmt =
-                        action.build_conservator_query(&matched_fields[..], &fetch_model, sql);
+                    let (sql, matched_fields) = replace_named_params(&lit_str.value());
+                    let query_stmt = action_spec.build_conservator_query(&matched_fields[..], sql);
                     quote!( #query_stmt)
                 }
                 _ => {
@@ -189,6 +414,7 @@ pub(crate) fn handler(
         quote! { #inputs,}
     };
     let ret = quote! {
+        #(#attrs)*
         #vis async fn #ident<E: ::conservator::Executor>(#inputs executor: &E) -> Result<#return_type, ::conservator::Error> {
             #(#body )*
         }
@@ -338,6 +564,167 @@ mod test {
         assert_eq!(
             expected.to_string(),
             handler(args, input).unwrap().to_string()
+        );
+    }
+
+    #[test]
+    fn should_not_corrupt_prefix_parameter_names() {
+        use super::replace_named_params;
+
+        let (sql1, params1) =
+            replace_named_params("SELECT * FROM users WHERE name = :user AND id = :user_id");
+        assert_eq!(sql1, "SELECT * FROM users WHERE name = $1 AND id = $2");
+        assert_eq!(params1, vec!["user", "user_id"]);
+
+        let (sql2, params2) =
+            replace_named_params("SELECT * FROM users WHERE id = :user_id AND name = :user");
+        assert_eq!(sql2, "SELECT * FROM users WHERE id = $1 AND name = $2");
+        assert_eq!(params2, vec!["user_id", "user"]);
+    }
+
+    #[test]
+    fn should_reuse_repeated_named_parameters() {
+        use super::replace_named_params;
+
+        let (sql, params) = replace_named_params(
+            "SELECT * FROM users WHERE name = :term OR email = :term AND status = :status",
+        );
+        assert_eq!(
+            sql,
+            "SELECT * FROM users WHERE name = $1 OR email = $1 AND status = $2"
+        );
+        assert_eq!(params, vec!["term", "status"]);
+    }
+
+    #[test]
+    fn should_handle_param_at_start_and_with_casts() {
+        use super::replace_named_params;
+
+        let (sql, params) = replace_named_params(":first_val::text = :second_val::text");
+        assert_eq!(sql, "$1::text = $2::text");
+        assert_eq!(params, vec!["first_val", "second_val"]);
+    }
+
+    #[test]
+    fn should_skip_literals_comments_and_slices() {
+        use super::replace_named_params;
+
+        let (sql, params) = replace_named_params(
+            "SELECT 'https://example.com:8080/:fake', 'it''s :fake', E'esc\\' :fake', \
+             \"col:fake\", $$ :dollar_fake $$, $tag$ :tagged_fake $tag$, arr[1:3] \
+             FROM t -- :line_comment\n \
+             /* :block /* :nested */ :still_block */ \
+             WHERE id = :real_id",
+        );
+        assert_eq!(
+            sql,
+            "SELECT 'https://example.com:8080/:fake', 'it''s :fake', E'esc\\' :fake', \
+             \"col:fake\", $$ :dollar_fake $$, $tag$ :tagged_fake $tag$, arr[1:3] \
+             FROM t -- :line_comment\n \
+             /* :block /* :nested */ :still_block */ \
+             WHERE id = $1"
+        );
+        assert_eq!(params, vec!["real_id"]);
+    }
+
+    #[test]
+    fn should_generate_execute_returning_u64_and_unit() {
+        use quote::quote;
+
+        let args = quote! { execute };
+        let input_u64 = quote! {
+            pub async fn mark_active(id: i32) -> u64 {
+                "UPDATE users SET active = true WHERE id = :id"
+            }
+        };
+        let expected_u64 = quote! {
+            pub async fn mark_active<E: ::conservator::Executor>(
+                id: i32,
+                executor: &E
+            ) -> Result<u64, ::conservator::Error> {
+                let params: Vec<&(dyn ::tokio_postgres::types::ToSql + Sync)> = vec![&id,];
+                executor.execute("UPDATE users SET active = true WHERE id = $1", &params).await
+            }
+        };
+        assert_eq!(
+            expected_u64.to_string(),
+            handler(args.clone(), input_u64).unwrap().to_string()
+        );
+
+        let input_unit = quote! {
+            pub async fn mark_inactive(id: i32) -> () {
+                "UPDATE users SET active = false WHERE id = :id"
+            }
+        };
+        let expected_unit = quote! {
+            pub async fn mark_inactive<E: ::conservator::Executor>(
+                id: i32,
+                executor: &E
+            ) -> Result<(), ::conservator::Error> {
+                let params: Vec<&(dyn ::tokio_postgres::types::ToSql + Sync)> = vec![&id,];
+                executor.execute("UPDATE users SET active = false WHERE id = $1", &params).await?;
+                Ok(())
+            }
+        };
+        assert_eq!(
+            expected_unit.to_string(),
+            handler(args.clone(), input_unit).unwrap().to_string()
+        );
+
+        let input_invalid = quote! {
+            pub async fn bad_execute(id: i32) -> i32 {
+                "DELETE FROM users WHERE id = :id"
+            }
+        };
+        assert!(handler(args, input_invalid).is_err());
+    }
+
+    #[test]
+    fn should_generate_scalar_required_and_optional() {
+        use quote::quote;
+
+        let args = quote! { scalar };
+        let input_req = quote! {
+            pub async fn count_users(active: bool) -> i64 {
+                "SELECT COUNT(*) FROM users WHERE active = :active"
+            }
+        };
+        let expected_req = quote! {
+            pub async fn count_users<E: ::conservator::Executor>(
+                active: bool,
+                executor: &E
+            ) -> Result<i64, ::conservator::Error> {
+                let params: Vec<&(dyn ::tokio_postgres::types::ToSql + Sync)> = vec![&active,];
+                executor.query_scalar::<i64>("SELECT COUNT(*) FROM users WHERE active = $1", &params).await
+            }
+        };
+        assert_eq!(
+            expected_req.to_string(),
+            handler(args.clone(), input_req).unwrap().to_string()
+        );
+
+        let input_opt = quote! {
+            pub async fn find_user_name(id: i32) -> Option<String> {
+                "SELECT name FROM users WHERE id = :id"
+            }
+        };
+        let expected_opt = quote! {
+            pub async fn find_user_name<E: ::conservator::Executor>(
+                id: i32,
+                executor: &E
+            ) -> Result<Option<String>, ::conservator::Error> {
+                let params: Vec<&(dyn ::tokio_postgres::types::ToSql + Sync)> = vec![&id,];
+                match executor.query_opt("SELECT name FROM users WHERE id = $1", &params).await? {
+                    Some(row) => row
+                        .try_get::<_, Option<String>>(0)
+                        .map_err(::conservator::Error::from),
+                    None => Ok(None),
+                }
+            }
+        };
+        assert_eq!(
+            expected_opt.to_string(),
+            handler(args, input_opt).unwrap().to_string()
         );
     }
 }
