@@ -633,30 +633,91 @@ impl UserService {
 Conservator includes a native migration system for database schema versioning:
 
 ```rust
-use conservator::{Migration, Migrator};
+use conservator::{Migration, Migrator, PooledConnection};
 
-// Define migrations
-let migrations = vec![
-    Migration::new(1, "create_users", "CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT)"),
-    Migration::new(2, "add_email", "ALTER TABLE users ADD COLUMN email TEXT"),
-];
+let pool = PooledConnection::from_url("postgres://user:pass@localhost:5432/dbname")?;
+let mut conn = pool.get().await?;
 
-// Create migrator
-let migrator = Migrator::new(migrations);
+// Define migrations in code
+let mut migrator = Migrator::new();
+migrator.add_migration(Migration::new(1, "create_users", "CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT)"));
+migrator.add_migration(Migration::new(2, "add_email", "ALTER TABLE users ADD COLUMN email TEXT"));
 
 // Run migrations
-let report = migrator.run(&pool).await?;
+let report = migrator.run(&mut conn).await?;
 println!("Applied {} migrations", report.applied.len());
 ```
 
-Or load from directory:
+Or load `<VERSION>_<DESCRIPTION>.sql` files from a directory at runtime:
 
 ```rust
 use conservator::Migrator;
 
 let migrator = Migrator::from_path("./migrations")?;
-migrator.run(&pool).await?;
+migrator.run(&mut conn).await?;
 ```
+
+Each migration runs in its own transaction and is recorded in `_conservator_migrations` with the SHA-256 of its SQL; a later run fails with `MigrateError::ChecksumMismatch` if an applied file was edited. By default `run` holds a session-level advisory lock (`pg_advisory_lock`) for the whole run, so several instances starting at once apply each migration exactly once.
+
+### Embedding migrations in the binary
+
+`embed_migrations!` reads the directory at compile time, so the SQL ships inside the binary and nothing has to be copied next to it:
+
+```rust
+// Path is relative to the crate's CARGO_MANIFEST_DIR
+let migrator = conservator::embed_migrations!("migrations");
+migrator.run(&mut conn).await?;
+```
+
+- File selection matches `Migrator::from_path` (`<VERSION>_<DESCRIPTION>.sql`, sorted by version; other files, names without `_`, and `*.down.*` files are skipped), and the SHA-256 of each file is computed at compile time. Checksums are identical to the ones `from_path` records, so switching an existing database from `from_path` to `embed_migrations!` keeps validating.
+- A missing directory, a version that is not an `i64`, or two files with the same version are compile errors.
+- Editing an embedded file triggers a rebuild, but adding or removing a file does not. Add a `build.rs` containing `println!("cargo:rerun-if-changed=migrations");` so new migrations are picked up.
+
+## Using with PgBouncer (transaction pooling)
+
+With `pool_mode = transaction`, PgBouncer lends a server connection to a client only for one transaction; each transaction, and each statement run outside a transaction, may use a different server connection. Conservator works behind it under these conditions.
+
+**PgBouncer version and prepared statements.** Use PgBouncer ≥ 1.21 with `max_prepared_statements > 0`. `tokio-postgres` sends every parameterized query as a protocol-level named prepared statement (`Parse` / `Bind` / `Execute`), even with conservator's statement cache disabled, and PgBouncer only tracks those statements across server connections from 1.21 on.
+
+**Statement cache capacity.** Keep conservator's per-connection cache below PgBouncer's limit: capacity ≤ `max_prepared_statements` × 0.75, for example `128` for `max_prepared_statements = 200`. The capacity is stored on each `PooledConnection` handle, so set it before cloning the handle; clones made earlier keep the old value.
+
+```rust
+use conservator::PooledConnection;
+
+// pgbouncer.ini: pool_mode = transaction, max_prepared_statements = 200
+let pool = PooledConnection::from_url("postgres://app:secret@pgbouncer:6432/app")?
+    .with_statement_cache_capacity(128);
+
+// Clone only after configuring: clones share the pool and copy the capacity
+let worker_pool = pool.clone();
+```
+
+**Migrations.** The default session-level migration lock is taken and released by separate statements, which PgBouncer may send to different server connections, leaking the lock. Either switch the migrator to transaction-scoped locks (`pg_advisory_xact_lock`, released by each migration transaction's `COMMIT` / `ROLLBACK`):
+
+```rust
+let mut migrator = conservator::embed_migrations!("migrations");
+migrator.set_use_xact_advisory_lock(true);
+migrator.run(&mut pool.get().await?).await?;
+```
+
+or run migrations over a direct connection to PostgreSQL that bypasses PgBouncer, keeping the default session lock:
+
+```rust
+// For example DATABASE_DIRECT_URL=postgres://app:secret@db:5432/app (PostgreSQL itself, not PgBouncer)
+let direct = PooledConnection::from_url(&std::env::var("DATABASE_DIRECT_URL")?)?;
+let mut conn = direct.get().await?;
+conservator::embed_migrations!("migrations").run(&mut conn).await?;
+```
+
+**Session state is not kept between transactions.** Do not rely on:
+
+- `SET` (use `SET LOCAL` inside a transaction instead);
+- temporary tables;
+- `WITH HOLD` cursors;
+- session-level advisory locks (`pg_advisory_lock`; use `pg_advisory_xact_lock` inside a transaction);
+- `LISTEN`.
+
+**`0A000` retry only outside transactions.** The automatic evict-and-retry for `cached plan must not change result type` (SQLSTATE `0A000`, typically after DDL) applies only to queries run outside a transaction. Inside a `Transaction`, conservator evicts the stale statement and returns the error, so retry the whole transaction.
 
 ## License
 

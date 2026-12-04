@@ -2,7 +2,7 @@
 extern crate self as conservator;
 
 use async_trait::async_trait;
-pub use conservator_macro::{Creatable, Domain, Selectable, TextEnum, sql};
+pub use conservator_macro::{Creatable, Domain, Selectable, TextEnum, embed_migrations, sql};
 
 // Re-export tokio_postgres types used by macros and error classification
 pub use tokio_postgres::Row;
@@ -34,6 +34,8 @@ pub use tokio_postgres_rustls::MakeRustlsConnect;
 pub use value::{IntoValue, Json, SqlType, SqlTypeWrapper, Value};
 
 // Native migration support
+#[doc(hidden)]
+pub use migrate::EmbeddedMigration;
 pub use migrate::{
     AppliedInfo, AppliedMigration, MigrateError, MigrateReport, Migration, Migrator,
 };

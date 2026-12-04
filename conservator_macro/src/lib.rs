@@ -2,6 +2,7 @@ use proc_macro::TokenStream;
 
 mod creatable;
 mod domain;
+mod migrations;
 mod selectable;
 mod sql;
 mod text_enum;
@@ -109,6 +110,54 @@ pub fn derive_text_enum_fn(input: TokenStream) -> TokenStream {
         Err((span, msg)) => {
             let error = quote::quote_spanned! {span=>
                 compile_error!(#msg);
+            };
+            proc_macro::TokenStream::from(error)
+        }
+    }
+}
+
+/// Embed a directory of SQL migrations in the binary and build a `conservator::Migrator`.
+///
+/// `embed_migrations!("migrations")` reads `$CARGO_MANIFEST_DIR/migrations` at compile time and
+/// expands to an expression of type `conservator::Migrator`. It applies the same rules as
+/// `Migrator::from_path`: files named `<VERSION>_<DESCRIPTION>.sql` are embedded in version
+/// order, while other files, names without `_`, and `*.down.*` files are skipped. Each migration
+/// carries its SQL (pulled in with `include_str!`) and the SHA-256 of that SQL computed at
+/// compile time, so checksums match those recorded by `Migrator::from_path` for the same files
+/// and a database migrated from disk keeps validating after switching to the embedded form.
+///
+/// A missing directory, a version that is not an `i64`, or two files with the same version are
+/// compile errors.
+///
+/// # Rebuilds
+///
+/// Editing an embedded file triggers a rebuild, but adding or removing a file does not. Add a
+/// build script so Cargo re-runs the build when the directory changes:
+///
+/// ```ignore
+/// // build.rs
+/// fn main() {
+///     println!("cargo:rerun-if-changed=migrations");
+/// }
+/// ```
+///
+/// # Example
+///
+/// ```ignore
+/// let pool = conservator::PooledConnection::from_url(&database_url)?;
+/// let mut conn = pool.get().await?;
+///
+/// let migrator = conservator::embed_migrations!("migrations");
+/// migrator.run(&mut conn).await?;
+/// ```
+#[proc_macro]
+pub fn embed_migrations(input: TokenStream) -> TokenStream {
+    let stream2 = proc_macro2::TokenStream::from(input);
+    match migrations::handler(stream2) {
+        Ok(stream) => proc_macro::TokenStream::from(stream),
+        Err((span, msg)) => {
+            let error = quote::quote_spanned! {span=>
+                compile_error!(#msg)
             };
             proc_macro::TokenStream::from(error)
         }
