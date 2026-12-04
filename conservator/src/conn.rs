@@ -2567,7 +2567,7 @@ mod tests {
         }
         assert_eq!(
             pg_cfg.get_tcp_user_timeout(),
-            Some(Duration::from_millis(4500))
+            Some(&Duration::from_millis(4500))
         );
 
         // target_session_attrs=read-only forwards directly to tokio_postgres::Config
