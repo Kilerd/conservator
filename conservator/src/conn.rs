@@ -4,7 +4,9 @@
 
 use crate::{Error, Executor, TransactionalExecutor};
 use async_trait::async_trait;
-use deadpool_postgres::{Config, Pool, Runtime};
+use deadpool_postgres::{
+    Config, ManagerConfig, Pool, PoolConfig, RecyclingMethod, Runtime, Timeouts,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 #[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
@@ -1297,6 +1299,9 @@ impl<T> StatementCacheLruRegistry<T> {
 #[derive(Clone)]
 pub struct PooledConnection {
     pool: Pool,
+    /// `ManagerConfig` the pool was built with; `None` when wrapping an existing pool
+    /// (`From<Pool>`), whose manager config `deadpool-postgres` does not expose.
+    manager_config: Option<Arc<ManagerConfig>>,
     statement_cache_enabled: bool,
     statement_cache_capacity: usize,
     statement_cache_lru: Arc<StatementCacheLruRegistry>,
@@ -1367,6 +1372,11 @@ impl PooledConnection {
     /// return distinct [`Error::UrlParse`] errors instead of being silently ignored (configure
     /// advanced options via [`Self::from_config`] or [`Self::from_config_with_tls`]).
     ///
+    /// The pool uses the `deadpool-postgres` defaults: `max_size` of twice the number of logical
+    /// CPUs, no wait/create/recycle timeouts, FIFO queueing, and [`RecyclingMethod::Fast`]. Use
+    /// [`Self::from_url_with_pool_config`] to set them from the same URL, and
+    /// [`Self::max_size`], [`Self::timeouts`], and [`Self::recycling_method`] to read them back.
+    ///
     /// # TLS behavior (compared with `libpq`)
     ///
     /// | `sslmode` | `libpq` | `conservator` (`tls-rustls` / `tls-rustls-ring`) | `conservator` (default) |
@@ -1397,6 +1407,82 @@ impl PooledConnection {
     /// ```
     pub fn from_url(url: &str) -> Result<Self, Error> {
         let parsed = parse_url_to_config(url)?;
+        Self::create_pool_for_ssl_mode(
+            parsed.config,
+            &parsed.pg_extras,
+            parsed.ssl_mode,
+            parsed.ssl_root_cert.as_ref(),
+        )
+    }
+
+    /// Create a connection pool from a PostgreSQL connection URL with explicit pool settings.
+    ///
+    /// The URL is parsed and validated exactly like [`Self::from_url`] (same query parameters,
+    /// TLS selection, and errors). In addition:
+    /// - `pool_config` sets the pool's `max_size`, `timeouts` (`wait`, `create`, `recycle`), and
+    ///   `queue_mode`. Start from `PoolConfig::default()` or `PoolConfig::new(max_size)` to keep
+    ///   the `deadpool-postgres` defaults for the fields you do not set. `max_size` must be at
+    ///   least 1: a pool of 0 connections would accept the configuration and then never hand out
+    ///   a connection, so `0` returns [`Error::InvalidPoolConfig`] ([`Self::from_config`] does
+    ///   not check this). Also set `timeouts.wait` in
+    ///   production, so a saturated pool returns a timeout error instead of waiting forever.
+    /// - `manager_config` sets the [`RecyclingMethod`] used when a connection is handed out
+    ///   again. `ManagerConfig::default()` is [`RecyclingMethod::Fast`], the same as
+    ///   [`Self::from_url`].
+    ///
+    /// Note that [`RecyclingMethod::Clean`] runs session-level statements (`RESET ALL`,
+    /// `pg_advisory_unlock_all()`, `DISCARD TEMP`, ...) on every checkout, which is not
+    /// supported behind transaction-pooling proxies such as PgBouncer (`pool_mode = transaction`).
+    /// A [`RecyclingMethod::Custom`] query must not contain `DISCARD ALL` or `DEALLOCATE`: they
+    /// drop the server-side prepared statements while the statement cache still holds them, so
+    /// every later cache hit fails with `prepared statement ... does not exist` (SQLSTATE
+    /// `26000`, which is not retried automatically).
+    ///
+    /// Read the effective settings back with [`Self::max_size`], [`Self::timeouts`], and
+    /// [`Self::recycling_method`] / [`Self::manager_config`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use conservator::PooledConnection;
+    /// use deadpool_postgres::{ManagerConfig, PoolConfig, RecyclingMethod, Timeouts};
+    /// use std::time::Duration;
+    ///
+    /// let mut pool_config = PoolConfig::new(16);
+    /// pool_config.timeouts = Timeouts {
+    ///     wait: Some(Duration::from_secs(5)),
+    ///     create: Some(Duration::from_secs(5)),
+    ///     recycle: Some(Duration::from_secs(1)),
+    /// };
+    /// let manager_config = ManagerConfig {
+    ///     recycling_method: RecyclingMethod::Verified,
+    /// };
+    ///
+    /// // Building the pool does not connect; connections are opened on first use.
+    /// let pool = PooledConnection::from_url_with_pool_config(
+    ///     "postgres://user:pass@localhost:5432/dbname",
+    ///     pool_config,
+    ///     manager_config,
+    /// )
+    /// .unwrap();
+    /// assert_eq!(pool.max_size(), 16);
+    /// assert_eq!(pool.timeouts().wait, Some(Duration::from_secs(5)));
+    /// assert_eq!(pool.recycling_method(), Some(&RecyclingMethod::Verified));
+    /// ```
+    pub fn from_url_with_pool_config(
+        url: &str,
+        pool_config: PoolConfig,
+        manager_config: ManagerConfig,
+    ) -> Result<Self, Error> {
+        if pool_config.max_size == 0 {
+            return Err(Error::InvalidPoolConfig(
+                "max_size must be at least 1: a pool of 0 connections never hands one out"
+                    .to_string(),
+            ));
+        }
+        let mut parsed = parse_url_to_config(url)?;
+        parsed.config.pool = Some(pool_config);
+        parsed.config.manager = Some(manager_config);
         Self::create_pool_for_ssl_mode(
             parsed.config,
             &parsed.pg_extras,
@@ -1530,8 +1616,9 @@ impl PooledConnection {
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
         let pg_config = build_pg_config_with_extras(&config, pg_extras)?;
+        let manager_config = config.get_manager_config();
         let manager =
-            deadpool_postgres::Manager::from_config(pg_config, tls, config.get_manager_config());
+            deadpool_postgres::Manager::from_config(pg_config, tls, manager_config.clone());
         let pool = Pool::builder(manager)
             .config(config.get_pool_config())
             .runtime(Runtime::Tokio1)
@@ -1539,6 +1626,7 @@ impl PooledConnection {
             .map_err(deadpool_postgres::CreatePoolError::Build)?;
         Ok(Self {
             pool,
+            manager_config: Some(Arc::new(manager_config)),
             statement_cache_enabled: true,
             statement_cache_capacity: DEFAULT_STATEMENT_CACHE_CAPACITY,
             statement_cache_lru: Arc::new(StatementCacheLruRegistry::new()),
@@ -1732,6 +1820,39 @@ impl PooledConnection {
         &self.pool
     }
 
+    /// Return the pool's current maximum number of connections.
+    ///
+    /// This is the configured `PoolConfig::max_size` (the `deadpool-postgres` default of twice
+    /// the number of logical CPUs when none was given). It is read from the live pool, so it
+    /// reflects later `pool().resize(...)` calls, which apply to every clone of this handle, and
+    /// is `0` once the pool has been closed (`pool().close()`).
+    pub fn max_size(&self) -> usize {
+        self.pool.status().max_size
+    }
+
+    /// Return the pool's wait, create, and recycle timeouts (`None` means no timeout, the
+    /// default).
+    pub fn timeouts(&self) -> Timeouts {
+        self.pool.timeouts()
+    }
+
+    /// Return the `ManagerConfig` the pool was built with.
+    ///
+    /// Returns `None` for a handle created with `PooledConnection::from(pool)`, because
+    /// `deadpool-postgres` does not expose the manager config of an existing pool.
+    pub fn manager_config(&self) -> Option<&ManagerConfig> {
+        self.manager_config.as_deref()
+    }
+
+    /// Return the [`RecyclingMethod`] the pool uses when a connection is handed out again.
+    ///
+    /// [`Self::from_url`] and [`Self::from_config`] without `config.manager` use
+    /// [`RecyclingMethod::Fast`]. Returns `None` for a handle created with
+    /// `PooledConnection::from(pool)` (see [`Self::manager_config`]).
+    pub fn recycling_method(&self) -> Option<&RecyclingMethod> {
+        self.manager_config().map(|config| &config.recycling_method)
+    }
+
     /// 获取一个连接
     ///
     /// 返回一个 `Connection`，连接在使用完毕后会自动归还到连接池。
@@ -1787,6 +1908,7 @@ impl From<Pool> for PooledConnection {
     fn from(pool: Pool) -> Self {
         Self {
             pool,
+            manager_config: None,
             statement_cache_enabled: true,
             statement_cache_capacity: DEFAULT_STATEMENT_CACHE_CAPACITY,
             statement_cache_lru: Arc::new(StatementCacheLruRegistry::new()),
@@ -3210,6 +3332,212 @@ mod tests {
         pool.set_statement_cache_capacity(128);
         assert!(pool.statement_cache_enabled());
         assert_eq!(pool.statement_cache_capacity(), 128);
+    }
+
+    #[test]
+    fn test_from_url_pool_defaults_unchanged() {
+        let url = "postgres://u:p@localhost:5432/db";
+        let pool = PooledConnection::from_url(url).unwrap();
+        assert_eq!(pool.max_size(), PoolConfig::default().max_size);
+        assert_eq!(pool.recycling_method(), Some(&RecyclingMethod::Fast));
+        assert_eq!(
+            pool.manager_config().map(|config| &config.recycling_method),
+            Some(&RecyclingMethod::Fast)
+        );
+        let timeouts = pool.timeouts();
+        assert_eq!(timeouts.wait, None);
+        assert_eq!(timeouts.create, None);
+        assert_eq!(timeouts.recycle, None);
+
+        // Passing the default configs explicitly builds the same pool as `from_url`
+        let explicit = PooledConnection::from_url_with_pool_config(
+            url,
+            PoolConfig::default(),
+            ManagerConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(explicit.max_size(), pool.max_size());
+        assert_eq!(explicit.recycling_method(), Some(&RecyclingMethod::Fast));
+        let timeouts = explicit.timeouts();
+        assert_eq!(timeouts.wait, None);
+        assert_eq!(timeouts.create, None);
+        assert_eq!(timeouts.recycle, None);
+        assert!(explicit.statement_cache_enabled());
+        assert_eq!(
+            explicit.statement_cache_capacity(),
+            DEFAULT_STATEMENT_CACHE_CAPACITY
+        );
+    }
+
+    #[test]
+    fn test_from_url_with_pool_config_applies_and_reads_back() {
+        let pool_config = PoolConfig {
+            max_size: 3,
+            timeouts: Timeouts {
+                wait: Some(Duration::from_millis(250)),
+                create: Some(Duration::from_secs(2)),
+                recycle: Some(Duration::from_secs(1)),
+            },
+            queue_mode: deadpool_postgres::QueueMode::Lifo,
+        };
+        for method in [
+            RecyclingMethod::Fast,
+            RecyclingMethod::Verified,
+            RecyclingMethod::Clean,
+            RecyclingMethod::Custom("SELECT 1".to_string()),
+        ] {
+            let pool = PooledConnection::from_url_with_pool_config(
+                "postgres://u:p@localhost:5432/db?sslmode=disable&application_name=app&keepalives_idle=30",
+                pool_config,
+                ManagerConfig {
+                    recycling_method: method.clone(),
+                },
+            )
+            .unwrap();
+            assert_eq!(pool.max_size(), 3);
+            assert_eq!(pool.pool().status().max_size, 3);
+            let timeouts = pool.timeouts();
+            assert_eq!(timeouts.wait, Some(Duration::from_millis(250)));
+            assert_eq!(timeouts.create, Some(Duration::from_secs(2)));
+            assert_eq!(timeouts.recycle, Some(Duration::from_secs(1)));
+            assert_eq!(pool.recycling_method(), Some(&method));
+
+            let cloned = pool.clone();
+            assert_eq!(cloned.recycling_method(), Some(&method));
+            assert_eq!(cloned.max_size(), 3);
+        }
+    }
+
+    #[test]
+    fn test_from_url_with_pool_config_validates_url_like_from_url() {
+        for url in [
+            "not a url",
+            "postgres://u:p@localhost:5432/db?unknown_key=1",
+            "postgres://u:p@localhost:5432/db?SSLMODE=disable",
+            "postgres://u:p@localhost:5432/db?sslmode=bogus",
+        ] {
+            let err = PooledConnection::from_url_with_pool_config(
+                url,
+                PoolConfig::new(2),
+                ManagerConfig::default(),
+            )
+            .expect_err("invalid URL must be rejected");
+            assert!(
+                matches!(err, Error::UrlParse(_)),
+                "expected Error::UrlParse for {url}, got {err:?}"
+            );
+            assert!(matches!(
+                PooledConnection::from_url(url),
+                Err(Error::UrlParse(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_from_url_with_pool_config_rejects_zero_max_size() {
+        for manager_config in [
+            ManagerConfig::default(),
+            ManagerConfig {
+                recycling_method: RecyclingMethod::Verified,
+            },
+        ] {
+            let err = PooledConnection::from_url_with_pool_config(
+                "postgres://u:p@localhost:5432/db",
+                PoolConfig::new(0),
+                manager_config,
+            )
+            .expect_err("max_size = 0 must be rejected");
+            assert!(
+                matches!(&err, Error::InvalidPoolConfig(msg) if msg.contains("max_size")),
+                "expected Error::InvalidPoolConfig, got {err:?}"
+            );
+        }
+
+        // Also with timeouts set: the pool would never hand out a connection either way
+        let mut pool_config = PoolConfig::new(0);
+        pool_config.timeouts.wait = Some(Duration::from_millis(10));
+        assert!(matches!(
+            PooledConnection::from_url_with_pool_config(
+                "postgres://u:p@localhost:5432/db",
+                pool_config,
+                ManagerConfig::default(),
+            ),
+            Err(Error::InvalidPoolConfig(_))
+        ));
+
+        // The smallest valid pool is accepted
+        let pool = PooledConnection::from_url_with_pool_config(
+            "postgres://u:p@localhost:5432/db",
+            PoolConfig::new(1),
+            ManagerConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(pool.max_size(), 1);
+    }
+
+    #[cfg(not(any(feature = "tls-rustls", feature = "tls-rustls-ring")))]
+    #[test]
+    fn test_from_url_with_pool_config_tls_modes_fail_without_tls_feature() {
+        let err = PooledConnection::from_url_with_pool_config(
+            "postgres://u:p@localhost:5432/db?sslmode=require",
+            PoolConfig::new(2),
+            ManagerConfig::default(),
+        )
+        .expect_err("expected TLS error when no TLS feature is enabled");
+        assert!(matches!(err, Error::Tls(_)), "got {err:?}");
+    }
+
+    #[cfg(any(feature = "tls-rustls", feature = "tls-rustls-ring"))]
+    #[test]
+    fn test_from_url_with_pool_config_selects_tls_like_from_url() {
+        let pool = PooledConnection::from_url_with_pool_config(
+            "postgres://u:p@localhost:5432/db?sslmode=verify-full",
+            PoolConfig::new(4),
+            ManagerConfig {
+                recycling_method: RecyclingMethod::Verified,
+            },
+        )
+        .unwrap();
+        assert_eq!(pool.max_size(), 4);
+        assert_eq!(pool.recycling_method(), Some(&RecyclingMethod::Verified));
+    }
+
+    #[test]
+    fn test_pool_settings_read_back_from_config_and_from_pool() {
+        let mut cfg = Config::new();
+        cfg.host = Some("localhost".to_string());
+        cfg.dbname = Some("db".to_string());
+        cfg.pool = Some(PoolConfig::new(5));
+        cfg.manager = Some(ManagerConfig {
+            recycling_method: RecyclingMethod::Verified,
+        });
+        let pool = PooledConnection::from_config(cfg).unwrap();
+        assert_eq!(pool.max_size(), 5);
+        assert_eq!(pool.recycling_method(), Some(&RecyclingMethod::Verified));
+
+        // `from_config` without `config.manager` keeps the `Fast` default
+        let mut cfg = Config::new();
+        cfg.host = Some("localhost".to_string());
+        cfg.dbname = Some("db".to_string());
+        let default_pool = PooledConnection::from_config(cfg).unwrap();
+        assert_eq!(
+            default_pool.recycling_method(),
+            Some(&RecyclingMethod::Fast)
+        );
+        assert_eq!(default_pool.max_size(), PoolConfig::default().max_size);
+
+        // A wrapped pool has no known manager config, but max_size and timeouts still read back
+        let wrapped = PooledConnection::from(pool.pool().clone());
+        assert_eq!(wrapped.max_size(), 5);
+        assert_eq!(wrapped.timeouts().wait, None);
+        assert!(wrapped.manager_config().is_none());
+        assert!(wrapped.recycling_method().is_none());
+
+        // max_size reads the live pool, so a resize is visible from every clone
+        let cloned = pool.clone();
+        pool.pool().resize(2);
+        assert_eq!(cloned.max_size(), 2);
+        assert_eq!(wrapped.max_size(), 2);
     }
 
     #[test]

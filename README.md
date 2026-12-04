@@ -95,6 +95,38 @@ Notes:
 - Query parameter names are strictly lowercase and fail closed (matching `libpq`): uppercase/mixed-case variants (e.g. `SSLMODE`, `sslMode`), valid-in-`libpq` but unsupported parameters (e.g. `sslcert`, `sslkey`, `sslpassword`, `sslcrl`, `sslcrldir`, `host`, `passfile`, `service`, `ssl`, `min_protocol_version`, `max_protocol_version`), and unrecognized query parameters all return distinct `Error::UrlParse` errors rather than being silently ignored; use `PooledConnection::from_config` / `from_config_with_tls` for unsupported options.
 - For client certificates (mTLS) or advanced `rustls` settings, pass a custom connector via `PooledConnection::from_url_with_tls(url, tls)` or `PooledConnection::from_config_with_tls(config, tls)`. When constructing a custom `rustls::ClientConfig`, prefer `ClientConfig::builder_with_provider(...)` so it does not depend on the process-default provider (see above).
 
+#### Pool Size, Timeouts, and Recycling
+
+`from_url` uses the `deadpool-postgres` pool defaults: `max_size` of twice the number of logical CPUs, no wait/create/recycle timeouts, and `RecyclingMethod::Fast` (a returned connection is only checked with `is_closed()`). To set them together with a URL, use `from_url_with_pool_config`; the URL is parsed and validated exactly as by `from_url`. Read the effective settings back from any handle:
+
+```rust
+use conservator::PooledConnection;
+use deadpool_postgres::{ManagerConfig, PoolConfig, RecyclingMethod, Timeouts};
+use std::time::Duration;
+
+let mut pool_config = PoolConfig::new(16); // max_size
+pool_config.timeouts = Timeouts {
+    wait: Some(Duration::from_secs(5)),    // waiting for a free connection
+    create: Some(Duration::from_secs(5)),  // opening a new connection
+    recycle: Some(Duration::from_secs(1)), // recycling a returned connection
+};
+let pool = PooledConnection::from_url_with_pool_config(
+    "postgres://user:pass@localhost:5432/dbname?sslmode=verify-full",
+    pool_config,
+    ManagerConfig { recycling_method: RecyclingMethod::Verified },
+)?;
+
+assert_eq!(pool.max_size(), 16);                    // live value, follows pool().resize(n)
+assert_eq!(pool.timeouts().wait, Some(Duration::from_secs(5)));
+assert_eq!(pool.recycling_method(), Some(&RecyclingMethod::Verified));
+```
+
+- Pass `PoolConfig::default()` / `ManagerConfig::default()` to keep a default; both together build the same pool as `from_url`.
+- `recycling_method()` / `manager_config()` return `None` only for handles created with `PooledConnection::from(pool)`, because `deadpool-postgres` does not expose the manager config of an existing pool. They read back the config given to `from_config` / `from_config_with_tls` (`config.manager`) as well.
+- `max_size` must be at least 1: `from_url_with_pool_config` rejects `max_size = 0` with `Error::InvalidPoolConfig` (a pool of 0 connections never hands one out). `from_config` / `from_config_with_tls` do not validate it, so check `config.pool` yourself there. Set `timeouts.wait` in production so a saturated pool returns a timeout error instead of waiting forever.
+- `RecyclingMethod::Clean` runs session-level statements (`RESET ALL`, `pg_advisory_unlock_all()`, `DISCARD TEMP`, ...) on every checkout; do not use it behind a transaction-pooling proxy (see [Using with PgBouncer](#using-with-pgbouncer-transaction-pooling)).
+- A `RecyclingMethod::Custom` query must not contain `DISCARD ALL` or `DEALLOCATE`: they drop the server-side prepared statements while the statement cache still holds them, so later cache hits fail with `prepared statement ... does not exist` (SQLSTATE `26000`, not retried automatically).
+
 #### Prepared Statement Caching
 
 Pooled connections and transactions automatically reuse prepared statements via `deadpool-postgres`'s per-connection `StatementCache` (`prepare_cached`), avoiding repeated `Parse + Describe` round trips for identical queries.
@@ -212,16 +244,17 @@ violation), but not writes that match an existing row by key:
   unless the conflict target includes the owner column (a unique index on `(owner, ..)`), so a
   conflict with another owner's row fails instead of updating it.
 - Update with the owner in the filter and check the affected row count, or lock the row first
-  with an owner-scoped `select().for_update()` in the same transaction:
+  with an owner-scoped `select().for_update()` in the same transaction and then modify and write
+  back the value that select returned, not the incoming one:
 
 ```rust
 let pk: Field<D::PrimaryKey> = Field::new(D::PK_FIELD_NAME, D::TABLE_NAME, true);
 let affected = D::update()
     .set(D::SOFT_DELETE_COLUMN, Some(now))
-    .filter(D::OWNER_COLUMN.eq(current) & pk.eq(id))
+    .filter(D::OWNER_COLUMN.eq(current) & pk.eq(id) & D::SOFT_DELETE_COLUMN.is_null())
     .execute(&tx)
     .await?;
-if affected != 1 { /* not found (or not yours) */ }
+if affected != 1 { /* not found, not yours, or already deleted */ }
 ```
 
 ### Auto-generated Methods
@@ -829,6 +862,8 @@ conservator::embed_migrations!("migrations").run(&mut conn).await?;
 - `WITH HOLD` cursors;
 - session-level advisory locks (`pg_advisory_lock`; use `pg_advisory_xact_lock` inside a transaction);
 - `LISTEN`.
+
+For the same reason keep the default `RecyclingMethod::Fast` (or `Verified`): `RecyclingMethod::Clean` sends session-level reset statements on every checkout.
 
 **`0A000` retry only outside transactions.** The automatic evict-and-retry for `cached plan must not change result type` (SQLSTATE `0A000`, typically after DDL) applies only to queries run outside a transaction. Inside a `Transaction`, conservator evicts the stale statement and returns the error, so retry the whole transaction.
 

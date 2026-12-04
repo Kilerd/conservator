@@ -69,6 +69,25 @@ let tls_pool = PooledConnection::from_url(
 // Custom TLS connector (e.g., mTLS):
 // PooledConnection::from_url_with_tls(url, custom_tls)?;
 // PooledConnection::from_config_with_tls(config, custom_tls)?;
+
+// Pool settings with a URL (defaults: max_size = 2 x logical CPUs, no timeouts, RecyclingMethod::Fast).
+// The URL is parsed/validated exactly like from_url; max_size = 0 returns Error::InvalidPoolConfig
+// (from_config / from_config_with_tls do not validate max_size).
+use deadpool_postgres::{ManagerConfig, PoolConfig, RecyclingMethod, Timeouts};
+use std::time::Duration;
+let mut pool_config = PoolConfig::new(16);
+pool_config.timeouts = Timeouts { wait: Some(Duration::from_secs(5)), ..Timeouts::new() };
+let pool = PooledConnection::from_url_with_pool_config(
+    "postgres://user:pass@localhost:5432/db",
+    pool_config,
+    ManagerConfig { recycling_method: RecyclingMethod::Verified }, // ManagerConfig::default() = Fast
+)?;
+pool.max_size();          // 16 (live: follows pool().resize(n))
+pool.timeouts();          // deadpool_postgres::Timeouts
+pool.recycling_method();  // Some(&RecyclingMethod::Verified); None only for PooledConnection::from(pool)
+pool.manager_config();    // Some(&ManagerConfig)
+// Don't use RecyclingMethod::Clean behind PgBouncer transaction pooling (it runs RESET ALL etc.).
+// RecyclingMethod::Custom must not contain DISCARD ALL / DEALLOCATE (breaks the statement cache: 26000).
 ```
 
 ### 3. Basic CRUD Operations
@@ -165,7 +184,8 @@ by primary key only (a value with another owner's id and your owner overwrites t
 to you; it also writes deleted_at back), and `on_conflict_do_update` has no owner condition. In scoped
 code never `save()` values with an untrusted primary key; update with
 `D::update().set(..).filter(D::OWNER_COLUMN.eq(current) & pk.eq(id))` and require 1 affected row, or
-`select().filter(owner & pk).for_update()` in the same transaction first.
+`select().filter(owner & pk).for_update()` in the same transaction first and write back the value it
+returned (not the incoming one).
 
 ### 3. Query Builder Pattern
 ```rust
@@ -541,8 +561,14 @@ match create_user.insert::<User>().execute(&pool).await {
 ### Issue: "Too many connections"
 **Solution**: Use connection pool with appropriate size:
 ```rust
-let config = PoolConfig::new(20);  // Max 20 connections
-let pool = PooledConnection::from_config("postgres://...", config).await?;
+use deadpool_postgres::{ManagerConfig, PoolConfig};
+
+let pool = PooledConnection::from_url_with_pool_config(
+    "postgres://...",
+    PoolConfig::new(20),        // Max 20 connections (must be >= 1)
+    ManagerConfig::default(),   // RecyclingMethod::Fast
+)?;
+assert_eq!(pool.max_size(), 20);
 ```
 
 ### Issue: Custom type not working

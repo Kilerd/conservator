@@ -39,3 +39,6 @@ mod dynamic_queries_partial_updates;
 
 #[path = "integration/joins.rs"]
 mod joins;
+
+#[path = "integration/pool_config.rs"]
+mod pool_config;
