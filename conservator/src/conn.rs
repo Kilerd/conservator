@@ -7,6 +7,23 @@ use async_trait::async_trait;
 use deadpool_postgres::{Config, Pool, Runtime};
 use tokio_postgres::{NoTls, Row, types::FromSql, types::ToSql};
 
+/// Quote a PostgreSQL identifier safely (`"` escaped as `""`).
+///
+/// Rejects empty identifiers and identifiers containing NUL bytes (`\0`).
+pub(crate) fn quote_pg_ident(ident: &str) -> Result<String, Error> {
+    if ident.is_empty() {
+        return Err(Error::InvalidQuery(
+            "PostgreSQL identifier must not be empty".to_string(),
+        ));
+    }
+    if ident.contains('\0') {
+        return Err(Error::InvalidQuery(
+            "PostgreSQL identifier must not contain NUL bytes".to_string(),
+        ));
+    }
+    Ok(format!("\"{}\"", ident.replace('"', "\"\"")))
+}
+
 /// 连接池包装器
 ///
 /// 提供便捷的方法来创建和管理 PostgreSQL 连接池
@@ -212,9 +229,76 @@ impl<'a> Transaction<'a> {
             .map_err(Error::from)
     }
 
+    /// Begin a nested transaction backed by an auto-named PostgreSQL `SAVEPOINT`.
+    ///
+    /// Committing the returned [`Transaction`] releases the savepoint; calling
+    /// [`rollback`](Self::rollback) or dropping it without committing rolls back only
+    /// the nested transaction while keeping the outer transaction active.
+    ///
+    /// If a statement inside the savepoint fails, call [`rollback`](Self::rollback)
+    /// (or drop the savepoint) instead of [`commit`](Self::commit); committing an
+    /// aborted savepoint fails with SQLSTATE `25P02` and leaves the outer transaction
+    /// in an aborted state.
+    pub async fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
+        let sp = self.inner.transaction().await?;
+        Ok(Transaction { inner: sp })
+    }
+
+    /// Begin a nested transaction backed by a named PostgreSQL `SAVEPOINT`.
+    ///
+    /// `name` is quoted as a PostgreSQL identifier (wrapped in double quotes with any
+    /// internal `"` doubled to `""`), so names containing spaces, reserved keywords,
+    /// punctuation, semicolons, quotes, or Unicode are safe against SQL injection across
+    /// `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, and `Drop`. Empty names and names
+    /// containing NUL bytes (`\0`) return [`Error::InvalidQuery`].
+    ///
+    /// Committing the returned [`Transaction`] releases the savepoint; calling
+    /// [`rollback`](Self::rollback) or dropping it without committing rolls back to
+    /// the savepoint, keeping the outer transaction healthy.
+    ///
+    /// If a statement inside the savepoint fails, call [`rollback`](Self::rollback)
+    /// (or drop the savepoint) instead of [`commit`](Self::commit); committing an
+    /// aborted savepoint fails with SQLSTATE `25P02` and leaves the outer transaction
+    /// in an aborted state.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use conservator::PooledConnection;
+    ///
+    /// # async fn example(pool: &PooledConnection) -> Result<(), conservator::Error> {
+    /// let mut conn = pool.get().await?;
+    /// let mut tx = conn.begin().await?;
+    /// {
+    ///     let sp = tx.savepoint("optional step").await?;
+    ///     sp.rollback().await?;
+    /// }
+    /// tx.commit().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn savepoint<I>(&mut self, name: I) -> Result<Transaction<'_>, Error>
+    where
+        I: Into<String>,
+    {
+        let raw_name = name.into();
+        let quoted = quote_pg_ident(&raw_name)?;
+        let sp = self.inner.savepoint(quoted).await?;
+        Ok(Transaction { inner: sp })
+    }
+
     /// 获取底层事务引用
     pub fn inner(&self) -> &deadpool_postgres::Transaction<'a> {
         &self.inner
+    }
+
+    /// Get a mutable reference to the underlying `deadpool_postgres::Transaction`.
+    ///
+    /// Note: calling `savepoint()` directly on the underlying `deadpool_postgres::Transaction`
+    /// bypasses `conservator`'s savepoint identifier quoting and validation. Prefer
+    /// [`Transaction::savepoint`] or [`Transaction::transaction`].
+    pub fn inner_mut(&mut self) -> &mut deadpool_postgres::Transaction<'a> {
+        &mut self.inner
     }
 }
 
@@ -402,5 +486,30 @@ impl<T: Executor + ?Sized> Executor for &T {
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<Row>, Error> {
         (*self).query_opt(query, params).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_quote_pg_ident_escapes_special_chars_and_rejects_invalid() {
+        assert_eq!(quote_pg_ident("sp_1").unwrap(), "\"sp_1\"");
+        assert_eq!(
+            quote_pg_ident("step 1; DROP TABLE jobs; --").unwrap(),
+            "\"step 1; DROP TABLE jobs; --\""
+        );
+        assert_eq!(
+            quote_pg_ident("weird \"quote\"").unwrap(),
+            "\"weird \"\"quote\"\"\""
+        );
+        assert_eq!(quote_pg_ident("保存点_测试").unwrap(), "\"保存点_测试\"");
+
+        assert!(matches!(quote_pg_ident(""), Err(Error::InvalidQuery(_))));
+        assert!(matches!(
+            quote_pg_ident("bad\0name"),
+            Err(Error::InvalidQuery(_))
+        ));
     }
 }
